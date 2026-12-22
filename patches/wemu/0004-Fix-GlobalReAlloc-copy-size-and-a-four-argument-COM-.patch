@@ -1,0 +1,39 @@
+From faac50a7404641740135464d97a0c9e4b764dcce Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:07:18 +0800
+Subject: [PATCH 04/13] Fix GlobalReAlloc copy size and a four-argument COM
+ stub
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/hle_base.rs        | 2 +-
+ src/hle_user_window.rs | 3 ++-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/hle_base.rs b/src/hle_base.rs
+index 2c954c1..43c927d 100644
+--- a/src/hle_base.rs
++++ b/src/hle_base.rs
+@@ -5465,7 +5465,7 @@ fn hle_ret_notimpl_12(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ // HLE helper ret_notimpl_16(arg0, arg1, arg2)
+ // Return unsupported and clean three stdcall arguments.
+ fn hle_ret_notimpl_16(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    hle_ret_notimpl(emu, 12)
++    hle_ret_notimpl(emu, 16)
+ }
+ 
+ // HLE helper ret_one(...)
+diff --git a/src/hle_user_window.rs b/src/hle_user_window.rs
+index fdbc66f..ce84ab2 100644
+--- a/src/hle_user_window.rs
++++ b/src/hle_user_window.rs
+@@ -1153,7 +1153,8 @@ fn hle_global_re_alloc(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+         emu.memory.memset(ptr, 0, size).hle();
+     }
+     if old != 0 {
+-        if let Ok(bytes) = emu.memory.read_bytes(old, size.min(4096) as usize) {
++        let keep = emu.hle.alloc_size(old).unwrap_or(0).min(size);
++        if let Ok(bytes) = emu.memory.read_bytes(old, keep as usize) {
+             emu.memory.write_bytes(ptr, &bytes).hle();
+         }
+         emu.hle.free_alloc(&mut emu.memory, old).hle();

@@ -1,0 +1,25 @@
+import { readFileSync } from "node:fs"; import vm from "node:vm";
+const src=readFileSync("web/engine.js","utf8");
+const cutout=src.slice(src.indexOf("class Saves {"),src.indexOf("class StorageError"));
+const disk=new Map(); let live=null, broken=false, failNext=0; const notes=[];
+const later=(f)=>setTimeout(f,1);
+const indexedDB={open(){const r={};later(()=>{ if(broken){r.error=new Error("lost");r.onerror();return}
+  const db={dead:false,close(){this.dead=true},transaction(){ if(this.dead) throw new Error("connection lost"); const tx={},puts=[];
+    const bad=failNext>0&&failNext--; later(()=>{ if(bad){tx.error=new Error("aborted");tx.onabort();} else {for(const[k,v]of puts)disk.set(k,structuredClone(v)); tx.oncomplete?.();}});
+    const q=(g)=>{const r={};later(()=>{r.result=g();r.onsuccess()});return r};
+    tx.objectStore=()=>({put:(v,k)=>puts.push([k,structuredClone(v)]),getAllKeys:()=>q(()=>[...disk.keys()]),getAll:()=>q(()=>[...disk.values()].map(v=>structuredClone(v)))}); return tx;}};
+  live=db; r.result=db; r.onsuccess();}); return r;}};
+const ctx=vm.createContext({indexedDB,performance,setTimeout:(f,ms)=>setTimeout(f,ms>=5000?50:ms),clearTimeout,encoder:new TextEncoder(),decoder:new TextDecoder(),post:(t,d)=>notes.push(d.text),Blob,Uint8Array,DataView,console,Map,Set,Promise,JSON,saves:undefined});
+vm.runInContext(cutout+";this.api={Saves,exportSaves,importSaves,savesState}",ctx); const {Saves,exportSaves,importSaves,savesState}=ctx.api;
+let bad=0; const t=(n,ok)=>{if(!ok)bad++;console.log(ok?"ok  ":"FAIL",n)}; const b=(...x)=>new Uint8Array(x); const w=ms=>new Promise(r=>setTimeout(r,ms));
+const K="c:\\save\\";
+let s=await Saves.open(); s.set(K+"a",{bytes:b(1)}); t("plain flush",await s.flush()&&disk.has(K+"a"));
+live.dead=true; s.set(K+"b",{bytes:b(2)}); t("reconnects after a lost connection",await s.flush()&&disk.has(K+"b"));
+failNext=1; s.set(K+"c",{bytes:b(3)}); t("retries an aborted write",await s.flush()&&disk.has(K+"c"));
+broken=true; live.dead=true; s.set(K+"d",{bytes:b(4)}); t("reports failure",await s.flush()===false&&s.dirty.size===1&&notes.length>0);
+broken=false; await w(150); t("saves later without help",disk.get(K+"d")?.bytes[0]===4&&s.dirty.size===0);
+s.set(K+"x",{deleted:true}); await s.flush(); const backup=await exportSaves(); s.set(K+"x",{bytes:b(9,9)}); s.set(K+"a",{bytes:b(7)}); await s.flush(); s.close();
+await importSaves(backup); t("restore keeps a newer save in a deleted slot",disk.get(K+"x").bytes?.length===2); t("restore replaces same name",disk.get(K+"a").bytes[0]===1);
+t("count",(await savesState()).saves===5);
+broken=true; const n=await savesState(); t("unavailable storage is reported",n.keepsSaves===false);
+console.log(bad?bad+" FAILED":"all passed"); process.exit(bad);

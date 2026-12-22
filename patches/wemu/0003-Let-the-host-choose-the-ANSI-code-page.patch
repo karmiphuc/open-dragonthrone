@@ -1,0 +1,89 @@
+From 019c82753df2152307e8900deed0bafd1a987282 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:54:59 +0800
+Subject: [PATCH 03/13] Let the host choose the ANSI code page
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/hle_base.rs            |  3 +++
+ src/hle_kernel_nls_time.rs | 13 ++++++++-----
+ src/wasm_exports.rs        |  9 +++++++++
+ 3 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/hle_base.rs b/src/hle_base.rs
+index 7ac7565..2c954c1 100644
+--- a/src/hle_base.rs
++++ b/src/hle_base.rs
+@@ -462,6 +462,8 @@ pub struct Hle {
+     // Presents to a primary surface; hosts use it to pace drawing.
+     pub primary_frames: u32,
+     wall_clock: Option<WallClock>,
++    /// What GetACP, GetOEMCP and GetConsoleCP report.
++    pub ansi_code_page: u32,
+     /// Return to the host right after each present to a primary surface.
+     pub yield_on_frame: bool,
+     // Mode set through SetDisplayMode; GetSystemMetrics reports it as the screen size.
+@@ -1362,6 +1364,7 @@ impl Hle {
+             primary_frames: 0,
+             yield_on_frame: false,
+             wall_clock: None,
++            ansi_code_page: 950,
+             held_buttons: 0,
+             ddraw_width: 640,
+             ddraw_height: 480,
+diff --git a/src/hle_kernel_nls_time.rs b/src/hle_kernel_nls_time.rs
+index eff82db..efaa453 100644
+--- a/src/hle_kernel_nls_time.rs
++++ b/src/hle_kernel_nls_time.rs
+@@ -368,23 +368,26 @@ fn hle_compare_string_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ }
+ 
+ // UINT GetACP(void)
+-// Return code page 936 for Rich4 Chinese text paths.
++// Return the host's choice; the default suits Chinese games.
+ fn hle_get_acp(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    ret(emu, 950);
++    let code_page = emu.hle.ansi_code_page;
++    ret(emu, code_page);
+     HleResult::Retn(0)
+ }
+ 
+ // UINT GetOEMCP(void)
+-// Return code page 936 for OEM text paths.
++// Return the same code page as GetACP.
+ fn hle_get_oemcp(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    ret(emu, 950);
++    let code_page = emu.hle.ansi_code_page;
++    ret(emu, code_page);
+     HleResult::Retn(0)
+ }
+ 
+ // UINT GetConsoleCP(void)
+ // Return the active ANSI/OEM code page used by the emulator.
+ fn hle_get_console_cp(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    ret(emu, 950);
++    let code_page = emu.hle.ansi_code_page;
++    ret(emu, code_page);
+     HleResult::Retn(0)
+ }
+ 
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index ebd67c1..7d5925d 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -525,6 +525,15 @@ pub unsafe extern "C" fn wemu_run(handle: u32, input_ptr: u32, input_len: u32) -
+     unsafe { run_slice(handle, input_ptr, input_len, DEFAULT_RUN_TIMEOUT_MS, false) }
+ }
+ 
++/// Choose the ANSI code page the guest sees, such as 1252 for an English program.
++/// Set it before loading the program.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_set_ansi_code_page(handle: u32, code_page: u32) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.hle.ansi_code_page = code_page;
++    }
++}
++
+ /// Give the guest the real date: UTC milliseconds since 1970 and the local offset.
+ #[no_mangle]
+ pub unsafe extern "C" fn wemu_set_wall_clock(handle: u32, unix_ms: f64, offset_minutes: i32) {

@@ -1,0 +1,372 @@
+From 7f274cac487174044bfb05c85d7cf15d274132d9 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:48:19 +0800
+Subject: [PATCH 02/13] Add frame pacing, wall clock, character input and
+ growable heap for the web player
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .cargo/config.toml         |  4 +--
+ src/hle_base.rs            | 11 +++++-
+ src/hle_directdraw.rs      |  1 +
+ src/hle_kernel_file.rs     |  7 ++--
+ src/hle_kernel_nls_time.rs | 70 ++++++++++++++++++++++++++++++++++++--
+ src/lib.rs                 | 15 ++++++++
+ src/wasm_alloc.rs          | 19 +++++++++++
+ src/wasm_exports.rs        | 61 ++++++++++++++++++++++++++++++++-
+ tools/wemu-node.mjs        |  2 +-
+ 9 files changed, 181 insertions(+), 9 deletions(-)
+
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index daab675..47c5fb0 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -3,9 +3,9 @@ rustflags = [
+     # wasm-ld does not use an ELF-style linker script. Reserve the identity
+     # guest window by placing Rust static data after 0x00010000..0x1a100000.
+     # Do not pass --stack-first; the Rust stack must stay after static data.
+-    # Fixed wasm memory: guest window plus 640 MiB Rust heap, no growth headroom.
++    # Guest window plus 128 MiB Rust heap; the allocator grows it up to 640 MiB.
+     "-C", "link-arg=--global-base=437256192",
+-    "-C", "link-arg=--initial-memory=1108344832",
++    "-C", "link-arg=--initial-memory=571473920",
+     "-C", "link-arg=--max-memory=1108344832",
+     "-C", "link-arg=--export-memory",
+     "-C", "link-arg=--Map=target/wasm32-unknown-unknown/wemu.map",
+diff --git a/src/hle_base.rs b/src/hle_base.rs
+index 9858742..7ac7565 100644
+--- a/src/hle_base.rs
++++ b/src/hle_base.rs
+@@ -459,6 +459,11 @@ pub struct Hle {
+     ddraw_enum_modes: Option<DDrawEnumModesState>,
+     // MK_LBUTTON | MK_RBUTTON currently held, reported with WM_MOUSEMOVE.
+     held_buttons: u32,
++    // Presents to a primary surface; hosts use it to pace drawing.
++    pub primary_frames: u32,
++    wall_clock: Option<WallClock>,
++    /// Return to the host right after each present to a primary surface.
++    pub yield_on_frame: bool,
+     // Mode set through SetDisplayMode; GetSystemMetrics reports it as the screen size.
+     display_mode: Option<(u32, u32)>,
+     ddraw_width: u32,
+@@ -1354,6 +1359,9 @@ impl Hle {
+             ddraw_enum_continue_thunk: 0,
+             ddraw_enum_modes: None,
+             display_mode: None,
++            primary_frames: 0,
++            yield_on_frame: false,
++            wall_clock: None,
+             held_buttons: 0,
+             ddraw_width: 640,
+             ddraw_height: 480,
+@@ -2229,7 +2237,8 @@ impl Hle {
+         }
+     }
+ 
+-    fn post_wm_char(&mut self, ch: u32) {
++    /// Queue only WM_CHAR, for hosts that report key down and up themselves.
++    pub fn post_wm_char(&mut self, ch: u32) {
+         const WM_CHAR: u32 = 0x0102;
+         let hwnd = self.focused_key_window();
+         let message = Message {
+diff --git a/src/hle_directdraw.rs b/src/hle_directdraw.rs
+index fa4307f..5a66fab 100644
+--- a/src/hle_directdraw.rs
++++ b/src/hle_directdraw.rs
+@@ -1248,6 +1248,7 @@ fn present_surface_if_primary(emu: &mut Emulator, surface: SurfaceInfo) -> Resul
+         surface.bpp,
+         surface.pitch
+     );
++    emu.hle.primary_frames = emu.hle.primary_frames.wrapping_add(1);
+     let owner = directdraw_surface_owner(emu, surface.obj);
+     if owner != 0 {
+         let linked = emu
+diff --git a/src/hle_kernel_file.rs b/src/hle_kernel_file.rs
+index d49f51e..ff85a5c 100644
+--- a/src/hle_kernel_file.rs
++++ b/src/hle_kernel_file.rs
+@@ -1562,8 +1562,11 @@ fn hle_drag_query_file_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ fn hle_get_system_time_as_file_time(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let out = arg(emu, 0);
+     emu.refresh_guest_time();
+-    let filetime =
+-        116_444_736_000_000_000u64 + emu.guest_time_ms.saturating_mul(TICKS_PER_MILLISECOND);
++    let unix_ms = match emu.hle.wall_clock {
++        Some(clock) => clock.now_unix_ms() as u64,
++        None => emu.guest_time_ms,
++    };
++    let filetime = 116_444_736_000_000_000u64 + unix_ms.saturating_mul(TICKS_PER_MILLISECOND);
+     if out != 0 {
+         write_filetime(emu, out, filetime);
+     }
+diff --git a/src/hle_kernel_nls_time.rs b/src/hle_kernel_nls_time.rs
+index de2971a..eff82db 100644
+--- a/src/hle_kernel_nls_time.rs
++++ b/src/hle_kernel_nls_time.rs
+@@ -566,7 +566,8 @@ fn hle_query_performance_frequency(emu: &mut Emulator, _: &HleEntry) -> HleResul
+ fn hle_get_local_time(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let out = arg(emu, 0);
+     if out != 0 {
+-        for (i, value) in [2026u16, 5, 4, 7, 12, 0, 0, 0].iter().enumerate() {
++        let fields = emu.hle.wall_clock.map_or([2026u16, 5, 4, 7, 12, 0, 0, 0], |clock| clock.system_time(true));
++        for (i, value) in fields.iter().enumerate() {
+             emu.memory
+                 .write_u16(out + (i as u32 * 2), *value)
+                 .hle();
+@@ -581,7 +582,8 @@ fn hle_get_local_time(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ fn hle_get_system_time(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let out = arg(emu, 0);
+     if out != 0 {
+-        for (i, value) in [2026u16, 5, 4, 7, 4, 0, 0, 0].iter().enumerate() {
++        let fields = emu.hle.wall_clock.map_or([2026u16, 5, 4, 7, 4, 0, 0, 0], |clock| clock.system_time(false));
++        for (i, value) in fields.iter().enumerate() {
+             emu.memory
+                 .write_u16(out + (i as u32 * 2), *value)
+                 .hle();
+@@ -907,3 +909,67 @@ fn locale_info_value(lctype: u32) -> &'static str {
+         _ => "",
+     }
+ }
++
++/// Real date supplied by the host; without it the clock APIs return a fixed date.
++#[derive(Clone, Copy)]
++struct WallClock {
++    /// UTC milliseconds since 1970 when the host's monotonic clock read `set_at_ms`.
++    unix_ms: i64,
++    set_at_ms: u64,
++    /// Minutes to add to UTC for local time.
++    offset_minutes: i32,
++}
++
++impl WallClock {
++    fn now_unix_ms(&self) -> i64 {
++        self.unix_ms + crate::host_time_ms().saturating_sub(self.set_at_ms) as i64
++    }
++
++    fn system_time(&self, local: bool) -> [u16; 8] {
++        let offset = if local { i64::from(self.offset_minutes) * 60_000 } else { 0 };
++        system_time_fields(self.now_unix_ms() + offset)
++    }
++}
++
++/// SYSTEMTIME words (year, month, weekday, day, hour, minute, second, ms).
++fn system_time_fields(unix_ms: i64) -> [u16; 8] {
++    let days = unix_ms.div_euclid(86_400_000);
++    let ms = unix_ms.rem_euclid(86_400_000);
++    // Gregorian date from a day count, with years starting in March.
++    let z = days + 719_468;
++    let era = z.div_euclid(146_097);
++    let doe = z.rem_euclid(146_097);
++    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let day = doy - (153 * mp + 2) / 5 + 1;
++    let month = if mp < 10 { mp + 3 } else { mp - 9 };
++    let year = yoe + era * 400 + i64::from(month <= 2);
++    [
++        year as u16,
++        month as u16,
++        (days + 4).rem_euclid(7) as u16,
++        day as u16,
++        (ms / 3_600_000) as u16,
++        (ms / 60_000 % 60) as u16,
++        (ms / 1_000 % 60) as u16,
++        (ms % 1_000) as u16,
++    ]
++}
++
++impl Hle {
++    pub fn set_wall_clock(&mut self, unix_ms: i64, offset_minutes: i32) {
++        self.wall_clock = Some(WallClock { unix_ms, set_at_ms: crate::host_time_ms(), offset_minutes });
++    }
++}
++
++#[cfg(test)]
++mod wall_clock_tests {
++    #[test]
++    fn dates_match_the_calendar() {
++        assert_eq!(super::system_time_fields(0), [1970, 1, 4, 1, 0, 0, 0, 0]);
++        // 2024-02-29 23:59:58.123 UTC, a Thursday in a leap year.
++        assert_eq!(super::system_time_fields(1_709_251_198_123), [2024, 2, 4, 29, 23, 59, 58, 123]);
++        assert_eq!(super::system_time_fields(1_704_067_200_000), [2024, 1, 1, 1, 0, 0, 0, 0]);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index aa7b47d..a92b629 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1161,6 +1161,7 @@ impl Emulator {
+ 
+         let mut next_check_insns = self.insns.saturating_add(LIVE_CPU_SERVICE_CHECK_INSNS);
+         let mut hle_calls_since_service = 0u32;
++        let frames_at_start = self.hle.primary_frames;
+ 
+         loop {
+             self.maybe_print_state(false);
+@@ -1190,6 +1191,10 @@ impl Emulator {
+             if let Some(outcome) = self.yield_if_no_task_runnable()? {
+                 return Ok(outcome);
+             }
++            if self.hle.yield_on_frame && self.hle.primary_frames != frames_at_start {
++                // A complete frame is on the primary surface: let the host show it.
++                return Ok(RunOutcome::Timeout);
++            }
+             if self.hle.take_cooperative_idle() {
+                 self.present_if_pending()?;
+                 // PeekMessage returned normally: guest code after it still
+@@ -2012,6 +2017,16 @@ impl Emulator {
+         Ok((stop, emu))
+     }
+ 
++    /// Fill `rgba` with the visible top-level client surface; None before one exists.
++    pub fn frame_rgba(&mut self, rgba: &mut Vec<u8>) -> Result<Option<(u32, u32)>> {
++        hle::flush_gdi_present_if_pending(self)?;
++        let Some((surface, width, height)) = self.presentation_screenshot_surface() else {
++            return Ok(None);
++        };
++        hle::surface_rgba_rect(self, surface, 0, 0, width as i32, height as i32, rgba)?;
++        Ok(Some((width, height)))
++    }
++
+     pub fn screenshot_png(&mut self) -> Result<Vec<u8>> {
+         hle::flush_gdi_present_if_pending(self)?;
+         if let Some((surface, width, height)) = self.presentation_screenshot_surface() {
+diff --git a/src/wasm_alloc.rs b/src/wasm_alloc.rs
+index 3d3fde1..19134b5 100644
+--- a/src/wasm_alloc.rs
++++ b/src/wasm_alloc.rs
+@@ -69,6 +69,10 @@ unsafe impl GlobalAlloc for FixedWasmAllocator {
+         let _lock = self.lock();
+         unsafe {
+             init_heap_once();
++            let found = alloc_locked(layout);
++            if !found.is_null() || !grow_heap(layout) {
++                return found;
++            }
+             alloc_locked(layout)
+         }
+     }
+@@ -100,6 +104,21 @@ unsafe fn init_heap_once() {
+     INITIALIZED = true;
+ }
+ 
++/// Extend linear memory so that `layout` fits, in steps of at least 32 MiB.
++unsafe fn grow_heap(layout: Layout) -> bool {
++    const STEP_PAGES: usize = 512;
++    let need = layout.size().saturating_add(layout.align() + HEADER_SIZE + 2 * MIN_ALIGN);
++    let need_pages = need.div_ceil(PAGE_SIZE);
++    for pages in [need_pages.max(STEP_PAGES), need_pages] {
++        let old = core::arch::wasm32::memory_grow(0, pages);
++        if old != usize::MAX {
++            insert_free(old * PAGE_SIZE, pages * PAGE_SIZE);
++            return true;
++        }
++    }
++    false
++}
++
+ unsafe fn alloc_locked(layout: Layout) -> *mut u8 {
+     let request_size = layout.size().max(1);
+     let request_align = layout.align().max(MIN_ALIGN);
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index 4e55171..ebd67c1 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -522,9 +522,61 @@ pub unsafe extern "C" fn wemu_complete_vfs_request(
+ 
+ #[no_mangle]
+ pub unsafe extern "C" fn wemu_run(handle: u32, input_ptr: u32, input_len: u32) -> i32 {
++    unsafe { run_slice(handle, input_ptr, input_len, DEFAULT_RUN_TIMEOUT_MS, false) }
++}
++
++/// Give the guest the real date: UTC milliseconds since 1970 and the local offset.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_set_wall_clock(handle: u32, unix_ms: f64, offset_minutes: i32) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.hle.set_wall_clock(unix_ms as i64, offset_minutes);
++    }
++}
++
++/// Number of presents to a primary surface so far.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_primary_frames(handle: u32) -> u32 {
++    instance_mut(handle)
++        .map(|wasm| wasm.emu.hle.primary_frames)
++        .unwrap_or(0)
++}
++
++/// Compose the visible frame into the surface RGBA buffer.
++/// Returns width << 16 | height, 0 when nothing is visible, or -1 on error.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_frame_rgba(handle: u32) -> i32 {
+     let Some(wasm) = instance_mut(handle) else {
+         return -1;
+     };
++    let result = wasm
++        .emu
++        .frame_rgba(&mut wasm.surface_rgba)
++        .map(|size| size.map_or(0, |(width, height)| (width << 16 | height) as i32));
++    finish_i32(wasm, result)
++}
++
++/// Run the guest until it finishes a frame, for at most `timeout_ms`.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_run_for(
++    handle: u32,
++    input_ptr: u32,
++    input_len: u32,
++    timeout_ms: u32,
++) -> i32 {
++    unsafe { run_slice(handle, input_ptr, input_len, timeout_ms, true) }
++}
++
++unsafe fn run_slice(
++    handle: u32,
++    input_ptr: u32,
++    input_len: u32,
++    timeout_ms: u32,
++    yield_on_frame: bool,
++) -> i32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return -1;
++    };
++    wasm.emu.hle.yield_on_frame = yield_on_frame;
+     let result = unsafe {
+         (|| -> Result<i32> {
+             wasm.last_next_wake_ms = RUN_WAIT_INDEFINITE_MS;
+@@ -534,7 +586,7 @@ pub unsafe extern "C" fn wemu_run(handle: u32, input_ptr: u32, input_len: u32) -
+                 wasm.last_stop = Some(stop);
+                 return Ok(stop_code(stop));
+             }
+-            match wasm.emu.run_until_yield(DEFAULT_RUN_TIMEOUT_MS)? {
++            match wasm.emu.run_until_yield(timeout_ms)? {
+                 RunOutcome::AsyncIo => Ok(RUN_ASYNC_IO),
+                 RunOutcome::Waiting { next_wake_ms } => {
+                     wasm.last_next_wake_ms = next_wake_ms.unwrap_or(RUN_WAIT_INDEFINITE_MS);
+@@ -614,6 +666,13 @@ pub unsafe extern "C" fn wemu_key_up(handle: u32, vk: u32) {
+     }
+ }
+ 
++#[no_mangle]
++pub unsafe extern "C" fn wemu_char(handle: u32, ch: u32) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.hle.post_wm_char(ch);
++    }
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn wemu_text(handle: u32, text_ptr: u32, text_len: u32) -> i32 {
+     let Some(wasm) = instance_mut(handle) else {
+diff --git a/tools/wemu-node.mjs b/tools/wemu-node.mjs
+index 684875c..3feb6b9 100644
+--- a/tools/wemu-node.mjs
++++ b/tools/wemu-node.mjs
+@@ -590,7 +590,7 @@ async function main() {
+     else if (action === "keyup") e.wemu_key_up(handle, x);
+     else if (action === "shot") saveShot(args[0]);
+     else throw new Error(`unknown event ${action}`);
+-    console.log(`event ${action} ${args.join(" ")} insns=${currentInsns()}`);
++    console.log(`event ${action} ${args.join(" ")} insns=${currentInsns()} presents=${e.wemu_present_generation_lo(handle) >>> 0}`);
+   };
+   while (currentInsns() < cfg.maxInsns && performance.now() - runStarted < cfg.maxMs) {
+     if (vfsFailure) throw vfsFailure;

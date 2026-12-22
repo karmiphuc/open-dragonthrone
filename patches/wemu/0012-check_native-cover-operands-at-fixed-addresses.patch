@@ -1,0 +1,80 @@
+From 9079bebc82616b13186928de34b0c55d72bc9876 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:16:26 +0800
+Subject: [PATCH 12/13] check_native: cover operands at fixed addresses
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/native.rs | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/src/native.rs b/src/native.rs
+index 5791ca4..844bb8e 100644
+--- a/src/native.rs
++++ b/src/native.rs
+@@ -274,6 +274,17 @@ impl Cpu {
+         let mut runs = 0u64;
+         for (index, &(code, run, base, scaled, scale, disp)) in CASES.iter().enumerate() {
+             let mut bad = false;
++            // An operand at a fixed address lies in the program's own data.
++            let fixed = (base < 0 && scaled < 0 && disp >= 0x0001_0000).then_some(disp);
++            let read_fixed = || fixed.map(|at| [r32(at), r32(at + 4), r32(at + 8)]);
++            let write_fixed = |words: Option<[u32; 3]>| {
++                if let (Some(at), Some(words)) = (fixed, words) {
++                    for (i, word) in words.into_iter().enumerate() {
++                        w32(at + i as u32 * 4, word);
++                    }
++                }
++            };
++            let original = read_fixed();
+             for _ in 0..rounds {
+                 if bad {
+                     break;
+@@ -311,6 +322,8 @@ impl Cpu {
+                     w8(CODE_AT + i as u32, *byte as u32);
+                 }
+                 let data = memory.read_bytes(DATA, SIZE as usize).unwrap();
++                let words = original.map(|_| [random(), random(), random()]);
++                write_fixed(words);
+                 let mut start = saved.clone();
+                 start.regs = regs;
+                 start.eip = CODE_AT;
+@@ -321,12 +334,15 @@ impl Cpu {
+                 let stepped = old.step(memory).is_ok();
+                 let old_data = memory.read_bytes(DATA, SIZE as usize).unwrap();
+                 memory.write_bytes(DATA, &data).unwrap();
++                let old_words = read_fixed();
++                write_fixed(words);
+                 let mut new = start.clone();
+                 new.memory = memory;
+                 unsettle(&mut new);
+                 let left = run(&mut new, 1, 0);
+                 settle(&mut new);
+                 let new_data = memory.read_bytes(DATA, SIZE as usize).unwrap();
++                let new_words = read_fixed();
+                 runs += 1;
+                 let same = if stepped {
+                     left == 0
+@@ -334,12 +350,13 @@ impl Cpu {
+                         && old.eip == new.eip
+                         && old.flags.word() == new.flags.word()
+                         && old_data == new_data
++                        && old_words == new_words
+                         && old.x87_control == new.x87_control
+                         && old.x87_status == new.x87_status
+                         && old.x87.iter().map(|v| v.to_bits()).eq(new.x87.iter().map(|v| v.to_bits()))
+                 } else {
+                     // A fault must leave the instruction to the interpreter.
+-                    left == 1 && new.eip == CODE_AT && new.regs == regs && new_data == data
++                    left == 1 && new.eip == CODE_AT && new.regs == regs && new_data == data && new_words == words
+                 };
+                 if !same {
+                     bad = true;
+@@ -349,6 +366,7 @@ impl Cpu {
+                     ));
+                 }
+             }
++            write_fixed(original);
+         }
+         *self = saved;
+         out.push_str(&format!("{} shapes, {runs} comparisons\n", CASES.len()));

@@ -1,0 +1,495 @@
+From 164be5370c7eba88759fec66e0faf0e327bfb33e Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:12:30 +0800
+Subject: [PATCH 07/13] Give maps a fixed hash so that every build behaves the
+ same
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/backend.rs           |  8 ++---
+ src/hash.rs              | 45 ++++++++++++++++++++++++++
+ src/hle_base.rs          | 68 ++++++++++++++++++++--------------------
+ src/hle_directx.rs       |  4 +--
+ src/hle_kernel_loader.rs |  4 +--
+ src/hle_user_dialog.rs   |  4 +--
+ src/hle_user_window.rs   |  2 +-
+ src/hle_vfs.rs           | 12 +++----
+ src/hle_winapi.rs        |  4 +--
+ src/hot.rs               |  2 +-
+ src/lab.rs               |  2 +-
+ src/lib.rs               |  9 +++---
+ src/profile.rs           |  2 +-
+ src/small_heap.rs        |  2 +-
+ 14 files changed, 107 insertions(+), 61 deletions(-)
+ create mode 100644 src/hash.rs
+
+diff --git a/src/backend.rs b/src/backend.rs
+index 43eb75b..3550bb3 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -1,7 +1,7 @@
+ #[cfg(target_os = "none")]
+ use crate::handheld::prelude::*;
+ #[cfg(feature = "sdl2")]
+-use std::collections::{HashMap, HashSet};
++use crate::hash::{HashMap, HashSet};
+ #[cfg(feature = "sdl2")]
+ use std::io::{Read, Write};
+ #[cfg(feature = "sdl2")]
+@@ -225,8 +225,8 @@ impl SdlBackend {
+             _sdl: sdl,
+             video,
+             event_pump,
+-            snapshot_windows: HashMap::new(),
+-            sdl_window_to_hwnd: HashMap::new(),
++            snapshot_windows: HashMap::default(),
++            sdl_window_to_hwnd: HashMap::default(),
+             snapshot_screenshot_hwnd: 0,
+             ws: ws_addr.as_deref().map(start_sdl_ws_control).transpose()?,
+         })
+@@ -391,7 +391,7 @@ impl Backend for SdlBackend {
+             .iter()
+             .map(|surface| (surface.handle, surface))
+             .collect::<HashMap<_, _>>();
+-        let mut live = HashSet::new();
++        let mut live = HashSet::default();
+         for window in snapshot
+             .windows
+             .iter()
+diff --git a/src/hash.rs b/src/hash.rs
+new file mode 100644
+index 0000000..d49ed75
+--- /dev/null
++++ b/src/hash.rs
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Maps with a fixed hash. The standard ones take their seed from addresses in
++//! the program, so iteration order, and with it guest allocation order, would
++//! differ from one build to the next. This one is also cheaper.
++#[cfg(target_os = "none")]
++pub use hashbrown::{HashMap, HashSet};
++#[cfg(not(target_os = "none"))]
++pub use fixed::{HashMap, HashSet};
++
++#[cfg(not(target_os = "none"))]
++mod fixed {
++    use std::hash::{BuildHasherDefault, Hasher};
++
++    pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Fixed>>;
++    pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fixed>>;
++
++    #[derive(Default)]
++    pub struct Fixed(u64);
++
++    impl Hasher for Fixed {
++        fn write(&mut self, bytes: &[u8]) {
++            for part in bytes.chunks(8) {
++                let mut word = [0; 8];
++                word[..part.len()].copy_from_slice(part);
++                self.write_u64(u64::from_le_bytes(word));
++            }
++        }
++
++        fn write_u8(&mut self, value: u8) {
++            self.write_u64(value.into());
++        }
++
++        fn write_u32(&mut self, value: u32) {
++            self.write_u64(value.into());
++        }
++
++        fn write_u64(&mut self, value: u64) {
++            self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++        }
++
++        fn finish(&self) -> u64 {
++            self.0.rotate_left(26)
++        }
++    }
++}
+diff --git a/src/hle_base.rs b/src/hle_base.rs
+index 43c927d..3d994b7 100644
+--- a/src/hle_base.rs
++++ b/src/hle_base.rs
+@@ -1,5 +1,5 @@
+ use std::cell::RefCell;
+-use std::collections::HashMap;
++use crate::hash::HashMap;
+ use std::fs::{self, File, OpenOptions};
+ use std::io::{Read, Seek, SeekFrom, Write};
+ use std::path::{Path, PathBuf};
+@@ -1242,7 +1242,7 @@ impl Hle {
+             sent_messages: SentMessages::default(),
+             next_thunk: HLE_BASE,
+             entries: Vec::new(),
+-            entries_by_name: HashMap::new(),
++            entries_by_name: HashMap::default(),
+             unresolved_hle_symbols: Vec::new(),
+             stubbed_hle_symbols: Vec::new(),
+             stub_call_bits: Vec::new(),
+@@ -1252,9 +1252,9 @@ impl Hle {
+             handles: Vec::new(),
+             next_file_serial: 0,
+             vfs: Vfs::default(),
+-            named_kernel_objects: HashMap::new(),
+-            modules: HashMap::new(),
+-            module_images: HashMap::new(),
++            named_kernel_objects: HashMap::default(),
++            modules: HashMap::default(),
++            module_images: HashMap::default(),
+             module_load_order: Vec::new(),
+             loader: LoaderState::default(),
+             next_module: 0x6000_0000,
+@@ -1265,30 +1265,30 @@ impl Hle {
+             private_arena: GuestArena::new("hle-private", HLE_PRIVATE_BASE, HLE_PRIVATE_SIZE),
+             private_on_guest_heap: std::env::var_os("WEMU_HLE_PRIVATE_ON_GUEST_HEAP").is_some(),
+             next_gdi_handle: GDI_HANDLE_BASE,
+-            gdi_fonts: HashMap::new(),
+-            gdi_bitmaps: HashMap::new(),
+-            gdi_brushes: HashMap::new(),
+-            gdi_pens: HashMap::new(),
+-            gdi_palettes: HashMap::new(),
+-            gdi_regions: HashMap::new(),
+-            gdi_dcs: HashMap::new(),
+-            gdi_dc_saves: HashMap::new(),
+-            windows: HashMap::new(),
+-            menus: HashMap::new(),
+-            accelerators: HashMap::new(),
+-            scroll_states: HashMap::new(),
++            gdi_fonts: HashMap::default(),
++            gdi_bitmaps: HashMap::default(),
++            gdi_brushes: HashMap::default(),
++            gdi_pens: HashMap::default(),
++            gdi_palettes: HashMap::default(),
++            gdi_regions: HashMap::default(),
++            gdi_dcs: HashMap::default(),
++            gdi_dc_saves: HashMap::default(),
++            windows: HashMap::default(),
++            menus: HashMap::default(),
++            accelerators: HashMap::default(),
++            scroll_states: HashMap::default(),
+             next_menu_handle: 0x5200_0000,
+             next_accelerator_handle: 0x5200_2000,
+             active_popup_menu: None,
+             hle_windows_dirty: false,
+-            window_class_procs: HashMap::new(),
+-            window_class_atoms: HashMap::new(),
+-            window_class_menus: HashMap::new(),
+-            window_class_atom_menus: HashMap::new(),
+-            window_class_backgrounds: HashMap::new(),
+-            window_class_atom_backgrounds: HashMap::new(),
++            window_class_procs: HashMap::default(),
++            window_class_atoms: HashMap::default(),
++            window_class_menus: HashMap::default(),
++            window_class_atom_menus: HashMap::default(),
++            window_class_backgrounds: HashMap::default(),
++            window_class_atom_backgrounds: HashMap::default(),
+             next_window_class_atom: 1,
+-            registered_window_messages: HashMap::new(),
++            registered_window_messages: HashMap::default(),
+             next_registered_window_message: 0xc000,
+             next_hook_handle: HOOK_HANDLE_BASE,
+             hooks: Vec::new(),
+@@ -1349,10 +1349,10 @@ impl Hle {
+             cursor_count: 0,
+             next_window_handle: 0x0002_0001,
+             presentation_generation: 0,
+-            guest_surfaces: HashMap::new(),
+-            surface_locks: HashMap::new(),
+-            ddraw_object_owners: HashMap::new(),
+-            ddraw_clipper_hwnds: HashMap::new(),
++            guest_surfaces: HashMap::default(),
++            surface_locks: HashMap::default(),
++            ddraw_object_owners: HashMap::default(),
++            ddraw_clipper_hwnds: HashMap::default(),
+             ddraw_vtable: 0,
+             ddraw2_vtable: 0,
+             ddraw_surface_vtable: 0,
+@@ -6253,7 +6253,7 @@ mod hle_base_tests {
+             ex_style: 0,
+             proc: 0x0040_1000,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Window,
+@@ -6294,7 +6294,7 @@ mod hle_base_tests {
+             ex_style: 0,
+             proc: 0x0040_1000,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Window,
+@@ -6332,7 +6332,7 @@ mod hle_base_tests {
+             ex_style: 0,
+             proc: 0x0040_1000,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Window,
+@@ -6360,7 +6360,7 @@ mod hle_base_tests {
+             ex_style: 0,
+             proc: 0x0040_2000,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Window,
+@@ -6401,7 +6401,7 @@ mod hle_base_tests {
+             ex_style: 0,
+             proc: 0x0040_1000,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Window,
+@@ -6429,7 +6429,7 @@ mod hle_base_tests {
+             ex_style: 0,
+             proc: 0,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Edit,
+diff --git a/src/hle_directx.rs b/src/hle_directx.rs
+index cc7d271..f8bf8b6 100644
+--- a/src/hle_directx.rs
++++ b/src/hle_directx.rs
+@@ -809,7 +809,7 @@ mod directx_tests {
+     use crate::cpu::Reg;
+     use crate::memory::PagePerm;
+     use crate::Emulator;
+-    use std::collections::HashMap;
++    use crate::hash::HashMap;
+ 
+     const TEST_STACK: u32 = 0x0001_0000;
+     const TEST_DATA: u32 = 0x0001_1000;
+@@ -834,7 +834,7 @@ mod directx_tests {
+             ex_style: 0,
+             proc: 0,
+             user_data: 0,
+-            extra: HashMap::new(),
++            extra: HashMap::default(),
+             enabled: true,
+             visible,
+             control_kind: HleControlKind::Window,
+diff --git a/src/hle_kernel_loader.rs b/src/hle_kernel_loader.rs
+index 1304cf8..a023270 100644
+--- a/src/hle_kernel_loader.rs
++++ b/src/hle_kernel_loader.rs
+@@ -26,7 +26,7 @@ struct LoaderState {
+     lock: ObjectRef,
+     process_exit: Option<u32>,
+     default_stack: u32,
+-    resource_only: std::collections::HashSet<u32>,
++    resource_only: crate::hash::HashSet<u32>,
+ }
+ 
+ impl Default for LoaderState {
+@@ -37,7 +37,7 @@ impl Default for LoaderState {
+             lock: KernelObject::new(mutex_kind(0)),
+             process_exit: None,
+             default_stack: 0x10_0000,
+-            resource_only: std::collections::HashSet::new(),
++            resource_only: crate::hash::HashSet::default(),
+         }
+     }
+ }
+diff --git a/src/hle_user_dialog.rs b/src/hle_user_dialog.rs
+index 8ace990..3b86dc1 100644
+--- a/src/hle_user_dialog.rs
++++ b/src/hle_user_dialog.rs
+@@ -1439,7 +1439,7 @@ fn create_dialog_window_from_template_data(
+         ex_style: template.ex_style,
+         proc,
+         user_data: 0,
+-        extra: std::collections::HashMap::new(),
++        extra: crate::hash::HashMap::default(),
+         enabled: (template.style & WS_DISABLED) == 0,
+         visible,
+         control_kind: HleControlKind::Window,
+@@ -1475,7 +1475,7 @@ fn create_dialog_window_from_template_data(
+             ex_style: control.ex_style,
+             proc: 0,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: (control.style & WS_DISABLED) == 0,
+             visible: (control.style & WS_VISIBLE) != 0,
+             control_kind,
+diff --git a/src/hle_user_window.rs b/src/hle_user_window.rs
+index ce84ab2..6386169 100644
+--- a/src/hle_user_window.rs
++++ b/src/hle_user_window.rs
+@@ -2941,7 +2941,7 @@ fn create_window_ex_common(emu: &mut Emulator, entry: &HleEntry, wide: bool) ->
+         ex_style,
+         proc,
+         user_data: 0,
+-        extra: std::collections::HashMap::new(),
++        extra: crate::hash::HashMap::default(),
+         enabled: (style & WS_DISABLED) == 0,
+         visible: (style & WS_VISIBLE) != 0,
+         control_kind: dialog_control_kind(&class_name),
+diff --git a/src/hle_vfs.rs b/src/hle_vfs.rs
+index d02314b..04df643 100644
+--- a/src/hle_vfs.rs
++++ b/src/hle_vfs.rs
+@@ -214,7 +214,7 @@ struct Vfs {
+     files: HashMap<String, Rc<RefCell<Vec<u8>>>>,
+     async_entries: HashMap<String, AsyncVfsEntry>,
+     nodes: HashMap<String, VfsNode>,
+-    hidden: std::collections::HashSet<String>,
++    hidden: crate::hash::HashSet<String>,
+     async_writable: bool,
+     async_mode: bool,
+     next_request_id: u32,
+@@ -238,14 +238,14 @@ impl Default for Vfs {
+             cwd_path: "\\".to_string(),
+             cwd_by_drive: std::array::from_fn(|_| "\\".to_string()),
+             enabled: false,
+-            files: HashMap::new(),
+-            async_entries: HashMap::new(),
+-            nodes: HashMap::new(),
+-            hidden: std::collections::HashSet::new(),
++            files: HashMap::default(),
++            async_entries: HashMap::default(),
++            nodes: HashMap::default(),
++            hidden: crate::hash::HashSet::default(),
+             async_writable: false,
+             async_mode: false,
+             next_request_id: 1,
+-            pending_requests: HashMap::new(),
++            pending_requests: HashMap::default(),
+             queued_requests: std::collections::VecDeque::new(),
+             completed_requests: Vec::new(),
+         }
+diff --git a/src/hle_winapi.rs b/src/hle_winapi.rs
+index 4376314..c488d15 100644
+--- a/src/hle_winapi.rs
++++ b/src/hle_winapi.rs
+@@ -920,7 +920,7 @@ mod tests {
+             ex_style: 0,
+             proc,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Window,
+@@ -1382,7 +1382,7 @@ mod tests {
+             ex_style: 0,
+             proc: 0,
+             user_data: 0,
+-            extra: std::collections::HashMap::new(),
++            extra: crate::hash::HashMap::default(),
+             enabled: true,
+             visible: true,
+             control_kind: HleControlKind::Edit,
+diff --git a/src/hot.rs b/src/hot.rs
+index 4a7a6c1..a87480a 100644
+--- a/src/hot.rs
++++ b/src/hot.rs
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ //! Counts of executed guest edges in the wasm build, and of Windows calls.
+ //! Only built with the `hot` feature. The output is the body of a WEMU-PROFILE.
+-use std::collections::HashMap;
++use crate::hash::HashMap;
+ use std::fmt::Write;
+ 
+ const FIRST: u32 = 0x0040_0000;
+diff --git a/src/lab.rs b/src/lab.rs
+index f7e6599..995a30c 100644
+--- a/src/lab.rs
++++ b/src/lab.rs
+@@ -2,7 +2,7 @@
+ //! Research recorder: which guest functions run, with what arguments, and who
+ //! writes a watched address. Only built with the `lab` feature.
+ use crate::cpu::{Cpu, Reg};
+-use std::collections::{HashMap, HashSet};
++use crate::hash::{HashMap, HashSet};
+ use std::fmt::Write;
+ 
+ struct Call {
+diff --git a/src/lib.rs b/src/lib.rs
+index 64e32c7..7e652ec 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,6 +18,7 @@ pub mod arena;
+ pub mod backend;
+ #[cfg(feature = "lab")]
+ pub mod lab;
++mod hash;
+ #[cfg(feature = "hot")]
+ mod hot;
+ pub mod cpu;
+@@ -618,7 +619,7 @@ pub struct Emulator {
+     current_hle_task: usize,
+     thread_scheduler: runtime::ThreadScheduler,
+     kernel_waits: kernel::KernelWaits,
+-    vfs_waiters: std::collections::HashMap<u32, usize>,
++    vfs_waiters: crate::hash::HashMap<u32, usize>,
+     process_peb_base: u32,
+     guest_idle_ms: u64,
+     ui_clock_start_ms: Option<u64>,
+@@ -674,7 +675,7 @@ impl Emulator {
+             current_hle_task: 0,
+             thread_scheduler: runtime::ThreadScheduler::default(),
+             kernel_waits: kernel::KernelWaits::default(),
+-            vfs_waiters: std::collections::HashMap::new(),
++            vfs_waiters: crate::hash::HashMap::default(),
+             process_peb_base: 0,
+             guest_idle_ms: 0,
+             ui_clock_start_ms: None,
+@@ -1300,7 +1301,7 @@ impl Emulator {
+             .iter()
+             .filter(|window| window.parent == 0 && window.visible && window.client_surface != 0)
+             .map(|window| window.client_surface)
+-            .collect::<std::collections::HashSet<_>>();
++            .collect::<crate::hash::HashSet<_>>();
+         let mut updates = Vec::new();
+         for surface in &snapshot.surfaces {
+             if !visible_surfaces.contains(&surface.handle) {
+@@ -2117,7 +2118,7 @@ impl Emulator {
+             .surfaces
+             .iter()
+             .map(|surface| (surface.handle, surface))
+-            .collect::<std::collections::HashMap<_, _>>();
++            .collect::<crate::hash::HashMap<_, _>>();
+         let candidates = snapshot
+             .windows
+             .iter()
+diff --git a/src/profile.rs b/src/profile.rs
+index 5e16c29..f752ef8 100644
+--- a/src/profile.rs
++++ b/src/profile.rs
+@@ -2,7 +2,7 @@
+ //! Optional native profiling. Count actual guest edges instead of writing
+ //! a register dump per instruction. No recorder exists in ordinary builds.
+ use sha2::{Digest, Sha256};
+-use std::collections::HashMap;
++use crate::hash::HashMap;
+ use std::io::{BufWriter, Write};
+ use std::path::Path;
+ 
+diff --git a/src/small_heap.rs b/src/small_heap.rs
+index 775f2e9..5f05070 100644
+--- a/src/small_heap.rs
++++ b/src/small_heap.rs
+@@ -6,7 +6,7 @@
+ 
+ #[cfg(target_os = "none")]
+ use crate::handheld::prelude::*;
+-use std::collections::HashMap;
++use crate::hash::HashMap;
+ 
+ pub const SMALL_MAX: u32 = 1024;
+ pub const CHUNK_SIZE: u32 = 0x1_0000;

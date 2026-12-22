@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Red Cliffs Player</title>
+<meta name="claude:search" content="A player for a classic 2002 Windows strategy game, running in the browser. You choose the game file made from your own copy, then play with touch or mouse. Vermilion poster of a burning fleet below dark cliffs. The page itself contains no game files.">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Red Cliffs">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#b3261a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" type="image/png" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="home">
+  <svg class="scene" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+    <circle cx="880" cy="250" r="150" fill="#f3d9b0"/>
+    <path fill="#7d140d" d="M0 520 90 380l60 40 70-150 80 60 60-90 90 160 60-20 70 130 120 50H0zM760 560l110-90 50 30 90-170 60 70 60-60 70 120v100z"/>
+    <path fill="#4a0b08" d="M0 610 60 470l80 50 60-110 90 120 50-40 80 110 140 40H0zM820 640l130-60 60-80 60 50 130-110v210z"/>
+    <path fill="#2a0605" d="M0 640h1200v160H0z"/>
+    <g fill="none" stroke="#b3261a" stroke-width="4" stroke-linecap="round" opacity=".8">
+      <path d="M640 690h120M820 730h260M960 772h150"/>
+    </g>
+    <g id="ship">
+      <path fill="#120303" d="M470 640h210l-26 40H500zM520 640V470h7v170zM600 640V440h8v200z"/>
+      <path fill="#d8472b" d="M530 480q52 40 0 110zM610 452q70 60 0 136z"/>
+      <path fill="#ffcf6b" d="M560 640q-20-34 8-62-2 26 16 34 0-20 14-34 16 34-2 62z"/>
+    </g>
+    <use href="#ship" transform="translate(-20 235) scale(.62)"/>
+    <use href="#ship" transform="translate(560 200) scale(.7)"/>
+  </svg>
+  <section class="panel">
+    <p class="glyph" lang="zh-Hant" aria-hidden="true">赤壁</p>
+    <h1>Dragon Throne: Battle of Red Cliffs</h1>
+    <p id="status" role="status">Looking for the game on this device…</p>
+    <progress id="bar" max="1" hidden></progress>
+    <div class="actions">
+      <button id="play" class="main" hidden>Play</button>
+      <button id="download" class="main" hidden>Download the game</button>
+      <button id="choose" hidden>Choose game file</button>
+      <button id="forget" class="quiet" hidden>Remove from this device</button>
+      <input id="file" type="file" hidden>
+    </div>
+    <div class="actions">
+      <button id="backup" class="quiet" hidden>Back up saved games</button>
+      <button id="restore" class="quiet" hidden>Restore saved games</button>
+      <input id="backup-file" type="file" hidden>
+    </div>
+    <dl class="help">
+      <div><dt>Tap</dt><dd>Select</dd></div>
+      <div><dt>Press and hold</dt><dd>Give an order (right-click)</dd></div>
+      <div><dt>Drag</dt><dd>Select a group</dd></div>
+      <div><dt>Two fingers</dt><dd>Move the map</dd></div>
+    </dl>
+  </section>
+</main>
+
+<div id="game" hidden>
+  <div id="stage"><canvas id="screen" width="640" height="480"></canvas><video id="video" playsinline hidden></video><i id="ring"></i></div>
+  <nav id="tools" aria-label="Game controls">
+    <button id="steward" aria-pressed="false" aria-expanded="false" aria-controls="council">Steward</button>
+    <button data-key="27">Esc</button>
+    <button id="order" aria-pressed="false">Order</button>
+    <button data-hold="17" aria-pressed="false">Ctrl</button>
+    <button data-hold="16" aria-pressed="false">Shift</button>
+    <button id="keys">Type</button>
+    <button data-key="112">Help</button>
+    <button id="sound" aria-pressed="true">Sound</button>
+    <button id="full">Full</button>
+  </nav>
+  <aside id="council" aria-label="Steward" hidden></aside>
+  <input id="typing" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Type into the game">
+  <p id="notice" role="alert" hidden></p>
+  <output id="stats" hidden></output>
+</div>
+<script src="panel.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

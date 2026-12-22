@@ -1,0 +1,198 @@
+From 048ef80265806b43ba7595741ee73efa7ff96d03 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:07:30 +0800
+Subject: [PATCH 06/13] Keep the Rust stack out of the guest window; add an
+ execution counter
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .cargo/config.toml  |  4 +++-
+ Cargo.toml          |  1 +
+ src/hot.rs          | 51 +++++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs          | 18 ++++++++++++++++
+ src/wasm_exports.rs | 23 ++++++++++++++++++++
+ 5 files changed, 96 insertions(+), 1 deletion(-)
+ create mode 100644 src/hot.rs
+
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 47c5fb0..6b72fc1 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -2,7 +2,9 @@
+ rustflags = [
+     # wasm-ld does not use an ELF-style linker script. Reserve the identity
+     # guest window by placing Rust static data after 0x00010000..0x1a100000.
+-    # Do not pass --stack-first; the Rust stack must stay after static data.
++    # The Rust stack must stay after static data: newer linkers put it first,
++    # at 0..0x00100000, where it overlaps the guest window.
++    "-C", "link-arg=--no-stack-first",
+     # Guest window plus 128 MiB Rust heap; the allocator grows it up to 640 MiB.
+     "-C", "link-arg=--global-base=437256192",
+     "-C", "link-arg=--initial-memory=571473920",
+diff --git a/Cargo.toml b/Cargo.toml
+index 833aadc..3d7fac3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,6 +12,7 @@ sdl2 = ["dep:sdl2"]
+ wasm-dom = []
+ aot-profile = ["dep:sha2"]
+ lab = []
++hot = []
+ aot = ["dep:sha2", "dep:libloading"]
+ 
+ [lints.rust]
+diff --git a/src/hot.rs b/src/hot.rs
+new file mode 100644
+index 0000000..4a7a6c1
+--- /dev/null
++++ b/src/hot.rs
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Counts of executed guest edges in the wasm build, and of Windows calls.
++//! Only built with the `hot` feature. The output is the body of a WEMU-PROFILE.
++use std::collections::HashMap;
++use std::fmt::Write;
++
++const FIRST: u32 = 0x0040_0000;
++const SPAN: usize = 0x0030_0000;
++
++#[derive(Default)]
++pub struct Hot {
++    pub on: bool,
++    // The usual successor of each instruction, by address. Others go to `rest`.
++    main: Vec<(u32, u64)>,
++    rest: HashMap<(u32, u32), u64>,
++    pub calls: HashMap<u32, u64>,
++}
++
++impl Hot {
++    pub fn start(&mut self) {
++        *self = Self { on: true, main: vec![(0, 0); SPAN], ..Self::default() };
++    }
++
++    #[inline(always)]
++    pub fn step(&mut self, from: u32, to: u32) {
++        if let Some(slot) = self.main.get_mut(from.wrapping_sub(FIRST) as usize) {
++            if slot.0 == to || slot.1 == 0 {
++                slot.0 = to;
++                slot.1 += 1;
++                return;
++            }
++        }
++        *self.rest.entry((from, to)).or_default() += 1;
++    }
++
++    pub fn report(&self, name: impl Fn(u32) -> String) -> String {
++        let mut out = String::new();
++        for (i, (to, count)) in self.main.iter().enumerate() {
++            if *count != 0 {
++                let _ = writeln!(out, "{:08x} {to:08x} {count}", FIRST + i as u32);
++            }
++        }
++        for ((from, to), count) in &self.rest {
++            let _ = writeln!(out, "{from:08x} {to:08x} {count}");
++        }
++        for (at, count) in &self.calls {
++            let _ = writeln!(out, "hle {} {count}", name(*at));
++        }
++        out
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 2ae4802..64e32c7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,6 +18,8 @@ pub mod arena;
+ pub mod backend;
+ #[cfg(feature = "lab")]
+ pub mod lab;
++#[cfg(feature = "hot")]
++mod hot;
+ pub mod cpu;
+ #[cfg(not(target_os = "none"))]
+ pub mod debugger;
+@@ -593,6 +595,8 @@ pub struct Emulator {
+     pub insns: u64,
+     #[cfg(feature = "lab")]
+     pub lab: lab::Lab,
++    #[cfg(feature = "hot")]
++    pub hot: hot::Hot,
+     pub max_insns: u64,
+     pub breakpoints: Vec<u32>,
+     pub trace: bool,
+@@ -648,6 +652,8 @@ impl Emulator {
+             max_insns: u64::MAX,
+             #[cfg(feature = "lab")]
+             lab: lab::Lab::default(),
++            #[cfg(feature = "hot")]
++            hot: hot::Hot::default(),
+             breakpoints: Vec::new(),
+             trace: false,
+             trace_after: 0,
+@@ -1796,6 +1802,10 @@ impl Emulator {
+             if outcome != StepOutcome::Halted {
+                 self.profile.step(eip, self.cpu.eip);
+             }
++            #[cfg(feature = "hot")]
++            if self.hot.on {
++                self.hot.step(eip, self.cpu.eip);
++            }
+             #[cfg(feature = "lab")]
+             if self.lab.on {
+                 self.lab.after(eip, lab_call, &self.cpu);
+@@ -1859,6 +1869,10 @@ impl Emulator {
+ 
+         if self.hle.contains_addr(self.cpu.eip) {
+             let eip = self.cpu.eip;
++            #[cfg(feature = "hot")]
++            if self.hot.on {
++                *self.hot.calls.entry(eip).or_default() += 1;
++            }
+             #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+             let old_sp = self.cpu.reg(cpu::Reg::Esp);
+             self.record_eip_history("hle");
+@@ -1920,6 +1934,10 @@ impl Emulator {
+             Ok(outcome) => outcome,
+             Err(err) => return Err(self.cpu_execution_error(eip, err)),
+         };
++        #[cfg(feature = "hot")]
++        if self.hot.on {
++            self.hot.step(eip, self.cpu.eip);
++        }
+         #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+         if step_outcome != StepOutcome::Halted {
+             self.profile.step(eip, self.cpu.eip);
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index 6b854b3..da50320 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -921,6 +921,29 @@ pub unsafe extern "C" fn wemu_call_guest(
+     finish_i32(wasm, result)
+ }
+ 
++/// 1 starts counting, 0 stops; 9 leaves the report in the blob.
++#[cfg(feature = "hot")]
++#[no_mangle]
++pub unsafe extern "C" fn wemu_hot(handle: u32, op: u32) -> u32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return 0;
++    };
++    let emu = &mut wasm.emu;
++    match op {
++        0 => emu.hot.on = false,
++        1 => emu.hot.start(),
++        _ => {
++            let name = |at| match emu.hle.entry_at(at) {
++                Some(entry) => format!("{}!{}", entry.dll, entry.name),
++                None => format!("{at:08x}"),
++            };
++            wasm.last_blob = emu.hot.report(name).into_bytes();
++            return wasm.last_blob.len() as u32;
++        }
++    }
++    0
++}
++
+ #[cfg(feature = "lab")]
+ #[no_mangle]
+ pub unsafe extern "C" fn wemu_lab(handle: u32, op: u32, value: u32) -> u32 {

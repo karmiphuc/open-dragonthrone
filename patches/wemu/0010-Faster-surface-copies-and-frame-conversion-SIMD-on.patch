@@ -1,0 +1,109 @@
+From 44e6c5ba9653c64d754b0ba5e1fcdcc454ce14a8 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:51:47 +0800
+Subject: [PATCH 10/13] Faster surface copies and frame conversion; SIMD on
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .cargo/config.toml    |  3 +++
+ src/hle_directdraw.rs | 30 ++++++++++++++++++++++++++++--
+ src/hle_directx.rs    | 18 +++++++++++-------
+ 3 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 6b72fc1..bc31fe1 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -1,5 +1,8 @@
+ [target.wasm32-unknown-unknown]
+ rustflags = [
++    # Safari has had this since 16.4. The other features that help here
++    # (bulk memory, sign extension, saturating conversions) are on by default.
++    "-C", "target-feature=+simd128",
+     # wasm-ld does not use an ELF-style linker script. Reserve the identity
+     # guest window by placing Rust static data after 0x00010000..0x1a100000.
+     # The Rust stack must stay after static data: newer linkers put it first,
+diff --git a/src/hle_directdraw.rs b/src/hle_directdraw.rs
+index 5a66fab..499f4b7 100644
+--- a/src/hle_directdraw.rs
++++ b/src/hle_directdraw.rs
+@@ -1396,6 +1396,10 @@ fn copy_surface_rect(
+     let row_bytes = width as usize * bpp;
+     let copy_bottom_up = dst.buffer == src.buffer && dst_y > src_rect.top;
+ 
++    // Rows of one surface may overlap; those of two never do.
++    let apart = dst.buffer != src.buffer;
++    let mut src_row = Vec::new();
++
+     for row_idx in 0..height {
+         let row = if copy_bottom_up {
+             height - 1 - row_idx
+@@ -1410,8 +1414,30 @@ fn copy_surface_rect(
+             .buffer
+             .wrapping_add((dst_y + row) as u32 * dst.pitch)
+             .wrapping_add(dst_x as u32 * bpp as u32);
+-        let src_row = emu.memory.read_bytes(src_addr, row_bytes)?;
+-        if let Some((low, high)) = color_key {
++        if apart && color_key.is_none() {
++            // SAFETY: a guest copy between two separate surfaces, clipped above.
++            #[cfg(not(debug_assertions))]
++            unsafe {
++                std::ptr::copy(src_addr as usize as *const u8, dst_addr as usize as *mut u8, row_bytes);
++            }
++            #[cfg(debug_assertions)]
++            {
++                let row = emu.memory.read_bytes(src_addr, row_bytes)?;
++                emu.memory.write_bytes(dst_addr, &row)?;
++            }
++            continue;
++        }
++        src_row.clear();
++        src_row.extend_from_slice(emu.memory.read_slice(src_addr, row_bytes)?);
++        if let (Some((low, high)), 2) = (color_key, bpp) {
++            for (px, src) in src_row.chunks_exact(2).enumerate() {
++                let value = u16::from_le_bytes([src[0], src[1]]);
++                if u32::from(value) < low || u32::from(value) > high {
++                    emu.memory
++                        .write_u16(dst_addr.wrapping_add(px as u32 * 2), value)?;
++                }
++            }
++        } else if let Some((low, high)) = color_key {
+             for px in 0..width as usize {
+                 let off = px * bpp;
+                 if !pixel_in_color_key(&src_row, off, bpp, low, high) {
+diff --git a/src/hle_directx.rs b/src/hle_directx.rs
+index f8bf8b6..eba8869 100644
+--- a/src/hle_directx.rs
++++ b/src/hle_directx.rs
+@@ -585,7 +585,7 @@ pub fn surface_rgba_rect(
+         .checked_mul(height)
+         .and_then(|pixels| pixels.checked_mul(4))
+         .ok_or_else(|| Error::Hle(format!("surface RGBA readback overflow {width}x{height}")))?;
+-    out.clear();
++    // Every byte is written below, so an earlier frame need not be cleared.
+     out.resize(len as usize, 0);
+ 
+     let bytes_per_pixel = surface.bytes_per_pixel() as usize;
+@@ -618,12 +618,16 @@ pub fn surface_rgba_rect(
+                 }
+             }
+             16 => {
+-                for x in 0..width as usize {
+-                    let value = u16::from_le_bytes([bytes[x * 2], bytes[x * 2 + 1]]);
+-                    let r = ((value >> 11) & 0x1f) as u8;
+-                    let g = ((value >> 5) & 0x3f) as u8;
+-                    let b = (value & 0x1f) as u8;
+-                    write_rgba(dst_row, x, expand5(r), expand6(g), expand5(b));
++                // Whole words without index checks, so that the compiler can
++                // use SIMD: a frame of the game is 768 rows of 1024 pixels.
++                for (dst, src) in dst_row.chunks_exact_mut(4).zip(bytes.chunks_exact(2)) {
++                    let value = u32::from(u16::from_le_bytes([src[0], src[1]]));
++                    let (r, g, b) = (value >> 11, value >> 5 & 0x3f, value & 0x1f);
++                    let rgba = (r << 3 | r >> 2)
++                        | (g << 2 | g >> 4) << 8
++                        | (b << 3 | b >> 2) << 16
++                        | 0xff00_0000;
++                    dst.copy_from_slice(&rgba.to_le_bytes());
+                 }
+             }
+             17..=24 => {

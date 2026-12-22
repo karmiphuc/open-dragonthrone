@@ -1,0 +1,107 @@
+From 8a996955c7dd05a4a13b44753db19baeaea02c5d Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:42:24 +0800
+Subject: [PATCH 13/13] Restore the CPU after a failed guest call
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ AOT_GUIDE.md        |  2 +-
+ src/lib.rs          |  9 +++++----
+ src/wasm_exports.rs | 24 +++++++++++++++++++++++-
+ 3 files changed, 29 insertions(+), 6 deletions(-)
+
+diff --git a/AOT_GUIDE.md b/AOT_GUIDE.md
+index ea28720..c56933c 100644
+--- a/AOT_GUIDE.md
++++ b/AOT_GUIDE.md
+@@ -182,7 +182,7 @@ Both ARM builds pass `-Ctarget-feature=-strict-align` to the player or specializ
+ ```sh
+ cargo build --release --target wasm32-unknown-unknown --features hot   # wemu_hot(handle, 1) starts, wemu_hot(handle, 9) reports to the blob
+ python3 tools/native_wasm.py game.exe --profile a.trace --profile b.trace --out "$private/hot.rs" --cover 0.9995 --fuzz
+-WEMU_NATIVE="$private/hot.rs" cargo build --release --target wasm32-unknown-unknown --features native
++WEMU_NATIVE="$private/hot.rs" cargo build --release --target wasm32-unknown-unknown --features native --target-dir "$private/target"  # never the default folder, which holds the public module
+ ```
+ 
+ This is a second implementation of the common instructions, so three checks guard it. The translator walks all emitted control flow and stops at any difference from the program. `wemu_check_native` compares each instruction shape with `Cpu::step` on random input (generate with `--fuzz`, call it before the program runs). A replay must end with equal instruction counts, memory and pictures in both builds. Code is used only if the hash of the loaded code section matches; self-modifying programs are not supported. The generated file and the module contain translated program code: keep both private.
+diff --git a/src/lib.rs b/src/lib.rs
+index d7a5756..b00e719 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1737,7 +1737,8 @@ impl Emulator {
+     }
+ 
+     /// Run one guest function to completion between two guest instructions, then
+-    /// restore the CPU. The caller must be at a point where the guest is idle.
++    /// restore the CPU, also after an error. The caller must be at a point where
++    /// the guest is idle.
+     /// Returns the function's EAX, or an error if it blocks or runs too long.
+     pub fn call_guest(&mut self, func: u32, ecx: u32, args: &[u32], budget: u64) -> Result<u32> {
+         const RETURN: u32 = 0x6fff_fff0;
+@@ -1764,9 +1765,9 @@ impl Emulator {
+                 Err(err) => break Err(err),
+             }
+         };
+-        if result.is_ok() {
+-            self.cpu = saved;
+-        }
++        // The CPU goes back even after an error, so that the guest resumes where it
++        // was idle. Its memory may still hold a half-finished change.
++        self.cpu = saved;
+         result
+     }
+ 
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index 91ba7d5..fdd5f62 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -66,6 +66,8 @@ struct WasmEmulator {
+     surface_rgba: Vec<u8>,
+     last_stop: Option<StopReason>,
+     last_next_wake_ms: u32,
++    /// The CPU before the guest call in progress, for a host whose call trapped.
++    before_call: Option<wemu::cpu::Cpu>,
+ }
+ 
+ impl WasmEmulator {
+@@ -85,6 +87,7 @@ impl WasmEmulator {
+             surface_rgba: Vec::new(),
+             last_stop: None,
+             last_next_wake_ms: RUN_WAIT_INDEFINITE_MS,
++            before_call: None,
+         }
+     }
+ 
+@@ -914,13 +917,32 @@ pub unsafe extern "C" fn wemu_call_guest(
+             .chunks_exact(4)
+             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+             .collect();
+-        let eax = wasm.emu.call_guest(func, ecx, &args, 20_000_000)?;
++        wasm.before_call = Some(wasm.emu.cpu.clone());
++        let eax = wasm.emu.call_guest(func, ecx, &args, 20_000_000);
++        wasm.before_call = None;
++        let eax = eax?;
+         unsafe { core::ptr::write_unaligned(result_ptr as usize as *mut u32, eax) };
+         Ok(0)
+     })();
+     finish_i32(wasm, result)
+ }
+ 
++/// After a guest call that trapped: put the CPU back where it was before the
++/// call. Returns 1 if there was such a call. Guest memory is not undone.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_abandon_call(handle: u32) -> i32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return -1;
++    };
++    match wasm.before_call.take() {
++        Some(cpu) => {
++            wasm.emu.cpu = cpu;
++            1
++        }
++        None => 0,
++    }
++}
++
+ /// Compare translated instructions with the interpreter on random input. The
+ /// report goes to the blob; its length is returned.
+ #[cfg(feature = "native")]

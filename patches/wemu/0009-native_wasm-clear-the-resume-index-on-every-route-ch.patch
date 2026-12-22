@@ -1,0 +1,488 @@
+From dfdd4b6a7b01a9112f7f4907ac926d399ae0ddd3 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:51:47 +0800
+Subject: [PATCH 09/13] native_wasm: clear the resume index on every route;
+ check the emitted control flow
+
+A resume that ended at an inner loop head left the index set, so the next
+pass of the outer loop jumped straight back into the inner one. Every path of
+the emitted text is now walked and compared with the instructions.
+Also: REP MOVS/STOS natively, several Rust modules, better function starts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/lib.rs           |   8 +-
+ src/native.rs        |  37 +++++++-
+ src/wasm_exports.rs  |  18 ++++
+ tools/native_wasm.py | 215 +++++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 257 insertions(+), 21 deletions(-)
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 85aa0fd..d7a5756 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -598,6 +598,9 @@ pub struct Emulator {
+     pub lab: lab::Lab,
+     #[cfg(feature = "hot")]
+     pub hot: hot::Hot,
++    /// Diagnosis: only the interpreter runs from this instruction on.
++    #[cfg(feature = "native")]
++    pub native_until: u64,
+     pub max_insns: u64,
+     pub breakpoints: Vec<u32>,
+     pub trace: bool,
+@@ -650,6 +653,8 @@ impl Emulator {
+             )),
+             image: None,
+             insns: 0,
++            #[cfg(feature = "native")]
++            native_until: u64::MAX,
+             max_insns: u64::MAX,
+             #[cfg(feature = "lab")]
+             lab: lab::Lab::default(),
+@@ -1799,7 +1804,8 @@ impl Emulator {
+             #[cfg(all(feature = "native", not(feature = "lab")))]
+             let native = true;
+             #[cfg(feature = "native")]
+-            if native {
++            if native && (cfg!(not(feature = "hot")) || insns < self.native_until) {
++                let end = if cfg!(feature = "hot") { end.min(self.native_until) } else { end };
+                 let retired = self.cpu.run_native(&mut self.memory, end - insns);
+                 if retired != 0 {
+                     insns += u64::from(retired);
+diff --git a/src/native.rs b/src/native.rs
+index afd3530..63da6e1 100644
+--- a/src/native.rs
++++ b/src/native.rs
+@@ -62,6 +62,36 @@ fn wf64(p: u32, v: f64) {
+     w32(p.wrapping_add(4), (bits >> 32) as u32);
+ }
+ 
++/// Copy or fill upwards, element by element as the guest would see it.
++#[inline(never)]
++fn movs<const SIZE: u32>(to: u32, from: u32, len: u32) {
++    let apart = to.wrapping_sub(from) >= len;
++    if apart && len >= 64 && to.checked_add(len).is_some() && from.checked_add(len).is_some() {
++        unsafe { core::ptr::copy(from as usize as *const u8, to as usize as *mut u8, len as usize) };
++        return;
++    }
++    for at in (0..len).step_by(SIZE as usize) {
++        let (from, to) = (from.wrapping_add(at), to.wrapping_add(at));
++        match SIZE {
++            1 => w8(to, r8(from)),
++            2 => w16(to, r16(from)),
++            _ => w32(to, r32(from)),
++        }
++    }
++}
++
++#[inline(never)]
++fn stos<const SIZE: u32>(to: u32, value: u32, len: u32) {
++    for at in (0..len).step_by(SIZE as usize) {
++        let to = to.wrapping_add(at);
++        match SIZE {
++            1 => w8(to, value),
++            2 => w16(to, value),
++            _ => w32(to, value),
++        }
++    }
++}
++
+ #[inline(always)]
+ fn carry_now(k: u32, a: u32, b: u32) -> bool {
+     let mask = u32::MAX >> [24, 16, 0, 0][(k & 3) as usize];
+@@ -269,6 +299,11 @@ impl Cpu {
+                     let times = scale + u32::from(base == scaled);
+                     regs[scaled as usize] = place.wrapping_sub(disp) / times;
+                 }
++                if code[0] == 0xf3 || code[0] == 0xf2 || (0xa4..0xb0).contains(&code[code.len() - 1]) && code.len() <= 2 {
++                    regs[1] = random() % 0x50;
++                    regs[6] = DATA + 0x400 + random() % 0x100;
++                    regs[7] = if random() % 2 == 0 { DATA + 0x380 + random() % 0x200 } else { DATA + 0x900 };
++                }
+                 for at in (DATA..DATA + SIZE).step_by(4) {
+                     w32(at, if at & 4 == 0 { random() } else { random() % 8 });
+                 }
+@@ -279,7 +314,7 @@ impl Cpu {
+                 let mut start = saved.clone();
+                 start.regs = regs;
+                 start.eip = CODE_AT;
+-                start.flags = Flags::from_word(random() & ARITHMETIC_FLAGS | 0x202);
++                start.flags = Flags::from_word(random() & (ARITHMETIC_FLAGS | FLAG_DF) | 0x202);
+                 start.x87 = (0..3).map(|_| random() as i32 as f64 / 64.0).collect();
+                 start.x87_control = 0x37f | (random() as u16 & 0xc00);
+                 let mut old = start.clone();
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index 50530f3..91ba7d5 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -935,6 +935,24 @@ pub unsafe extern "C" fn wemu_check_native(handle: u32, rounds: u32, seed: u32)
+     wasm.last_blob.len() as u32
+ }
+ 
++/// Stop using translated code at this instruction count, to bisect a fault.
++#[cfg(all(feature = "native", feature = "hot"))]
++#[no_mangle]
++pub unsafe extern "C" fn wemu_native_until(handle: u32, insns: f64) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.native_until = insns as u64;
++    }
++}
++
++/// Stop the guest at exactly this instruction count, to read its state.
++#[cfg(feature = "hot")]
++#[no_mangle]
++pub unsafe extern "C" fn wemu_stop_at(handle: u32, insns: f64) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.max_insns = insns as u64;
++    }
++}
++
+ /// 1 starts counting, 0 stops; 9 leaves the report in the blob.
+ #[cfg(feature = "hot")]
+ #[no_mangle]
+diff --git a/tools/native_wasm.py b/tools/native_wasm.py
+index b3a02c1..e91c9ab 100644
+--- a/tools/native_wasm.py
++++ b/tools/native_wasm.py
+@@ -8,7 +8,7 @@ works on the interpreter's own Cpu, counts instructions exactly, and may stop
+ at any block, from where the interpreter carries on. An instruction that this
+ file does not know is handed to `Cpu::step`.
+ """
+-import argparse, bisect, collections, sys, threading
++import argparse, bisect, collections, re, sys, threading
+ 
+ import capstone
+ import pefile
+@@ -24,6 +24,8 @@ MASK = {8: "0xff", 16: "0xffff", 32: "0xffffffff"}
+ WIDTH = {8: 0, 16: 1, 32: 2}
+ # Lazy flag kinds, shared with src/native.rs.
+ RAW, RES, ADD, SUB = 0, 0x10, 0x20, 0x30
++PART = 8000  # instructions in one Rust module
++INLINE = 12  # a function this short may be copied into its callers
+ FLAGS = ["fk", "fa", "fb", "ck", "ca", "cb"]
+ STOP = {"int3", "int", "hlt", "in", "out", "insb", "insd", "outsb", "outsd", "iretd", "into", "retf", "ljmp", "lcall", "bound", "arpl", "ud2"}
+ 
+@@ -248,12 +250,12 @@ class Function:
+             here = "entry"
+             for stop in stops:
+                 if here != stop:
+-                    self.routes[here][r] = (stop, stop in loops)
++                    self.routes[here][r] = stop
+                 here = stop
+-        self.routes["entry"].setdefault(0, (root, root in loops))
++        self.routes["entry"].setdefault(0, root)
+         self.loops = loops
+-        graph = {n: list(dict.fromkeys([*succ[n], *(d for d, _ in self.routes.get(n, {}).values())])) for n in succ}
+-        graph["entry"] = list(dict.fromkeys(d for d, _ in self.routes["entry"].values()))
++        graph = {n: list(dict.fromkeys([*succ[n], *self.routes.get(n, {}).values()])) for n in succ}
++        graph["entry"] = list(dict.fromkeys(self.routes["entry"].values()))
+         self.index, self.pred, self.idom = dominators(graph, "entry")
+         for n in graph:
+             for s in graph[n]:
+@@ -300,22 +302,25 @@ class Function:
+             self.out("}")
+ 
+     def route(self, node):
++        # `r` must be 0 once the destination is reached, or the next pass of
++        # an outer loop would be routed again. A destination without routes
++        # of its own cannot clear it, so that is done here.
+         routes = self.routes.get(node)
+         if not routes:
+             return
+         self.out("match r {" if node == "entry" else "if r != 0 { match r {")
+         group = collections.defaultdict(list)
+-        for r, where in routes.items():
+-            group[where].append(r)
+-        for (dest, keep), rs in group.items():
++        for r, dest in routes.items():
++            group[dest].append(r)
++        for dest, rs in group.items():
+             if node == "entry" and 0 in rs:
+                 continue
+-            self.out(" | ".join(map(str, sorted(rs))) + " => {" + ("" if keep else "r = 0;"))
++            self.out(" | ".join(map(str, sorted(rs))) + " => {" + ("" if dest in self.routes else "r = 0;"))
+             self.branch(node, dest)
+             self.out("}")
+         if node == "entry":
+             self.out("_ => {")
+-            self.branch(node, routes[0][0])
++            self.branch(node, routes[0])
+             self.out("} }")
+         else:
+             self.out("_ => r = 0, } }")
+@@ -438,8 +443,10 @@ class Function:
+     def known(self, i, back):
+         """Emit one straight-line instruction. False means: use the interpreter."""
+         m, ops, raw = i.mnemonic, i.operands, i.bytes
+-        if i.prefix[0] or i.prefix[3]:
++        if i.prefix[3]:
+             return False
++        if i.prefix[0]:
++            return self.repeat(i, back)
+         out = self.out
+         mem = next((o for o in ops if o.type == X.X86_OP_MEM), None)
+         w = ops[0].size * 8 if ops else 32
+@@ -581,6 +588,22 @@ class Function:
+             return True
+         return False
+ 
++    def repeat(self, i, back):
++        """REP MOVS and REP STOS, forwards. The other direction is interpreted."""
++        form = {"rep movsb": ("movs", 1), "rep movsw": ("movs", 2), "rep movsd": ("movs", 4),
++                "rep stosb": ("stos", 1), "rep stosw": ("stos", 2), "rep stosd": ("stos", 4)}.get(i.mnemonic)
++        if not form or i.prefix[1]:
++            return False
++        name, size = form
++        regs = ("esi", "edi", "ecx") if name == "movs" else ("edi", "ecx")
++        self.out(f"if cpu.flags.control & FLAG_DF == 0 && ecx < 0x10000000 {{ let n = ecx * {size}; {name}::<{size}>(edi, {'esi' if name == 'movs' else 'eax'}, n);")
++        self.out(("esi = esi.wrapping_add(n); " if name == "movs" else "") + "edi = edi.wrapping_add(n); ecx = 0; } else {")
++        self.slow(i, back)
++        # Neither form touches the flags, but slow() reloads them.
++        self.last, self.carry, self.paired = None, None, False
++        self.out("}")
++        return True
++
+     def float(self, i, mem):
+         m, raw = i.mnemonic, bytes(i.bytes)
+         if i.prefix[2]:
+@@ -618,6 +641,7 @@ class Function:
+         self.last = self.carry = None
+         self.paired = False
+         n = len(b.ins)
++        self.out(f"//@ {b.at:x}")
+         if n:
+             self.out(f"if left < {n} {{")
+             self.leave(b.at)
+@@ -630,6 +654,7 @@ class Function:
+                     del self.lines[mark:]
+                     self.last, self.carry, self.paired = state
+                     self.slow(i, n - k)
++                self.lines[mark:] = [" ".join(self.lines[mark:])]  # check() wants whole statements
+                 continue
+             m = i.mnemonic
+             if m == "ret":
+@@ -693,6 +718,140 @@ class Function:
+         else:
+             self.branch(b.at, b.after)
+ 
++    def check(self):
++        """Walk every path of the emitted text; each block must lead to exactly its successors."""
++        lines, at = self.lines, 0
++        NODES = [("exit",)]
++
++        def node(*what):
++            NODES.append(what)
++            return len(NODES) - 1
++
++        def parse(stop):
++            """Statements up to a line that `stop` accepts, which is not consumed."""
++            nonlocal at
++            seq = []
++            while at < len(lines) and not stop(lines[at]):
++                line = lines[at]
++                at += 1
++                if m := re.match(r"'(l|b)([0-9a-f]+): (loop )?\{$", line):
++                    seq.append(("label", m[1] + m[2], parse(lambda x: x == "}")))
++                    at += 1
++                elif m := re.match(r"(continue|break) '([lb][0-9a-f]+);$", line):
++                    seq.append(("goto", m[2]))
++                elif line.startswith("//@ "):
++                    seq.append(("mark", int(line[4:], 16)))
++                elif line.startswith(("match r {", "if r != 0 { match r {")) or line.endswith("match to {"):
++                    kind, arms, other = "r" if "match r" in line else "to", {}, []
++                    while True:
++                        arm = lines[at]
++                        at += 1
++                        if arm == "_ => r = 0, } }":
++                            other = [("clear",)]
++                            break
++                        if arm.startswith("_ => {") and arm.endswith("} }"):
++                            other = [("exit",)]
++                            break
++                        body = [("clear",)] if arm.endswith("r = 0;") else []
++                        body += parse(lambda x: x in ("}", "} }"))
++                        at += 1
++                        if arm.startswith("_ => {"):
++                            other = body
++                            break
++                        for v in arm.split(" => ")[0].split(" | "):
++                            arms[int(v, 0)] = body
++                    seq.append(("match", kind, arms, other))
++                elif line.startswith("if ") and line.count("{") > line.count("}"):
++                    then = parse(lambda x: x.startswith("}") or x.endswith("} else {"))
++                    end, other = lines[at], []
++                    at += 1
++                    if end.endswith("} else {"):
++                        other = parse(lambda x: x.startswith("}"))
++                        at += 1
++                    seq.append(("if", then, other))
++                elif re.search(r"(^|[;}] )return left;$", line):
++                    seq.append(("exit",))
++                else:
++                    assert line.count("{") == line.count("}") or line.startswith("} left -= "), line
++            return seq
++
++        def link(seq, after, labels):
++            for x in reversed(seq):
++                if x[0] == "exit":
++                    after = 0
++                elif x[0] == "goto":
++                    after = labels[x[1]]
++                elif x[0] == "mark":
++                    after = node("mark", x[1], after)
++                elif x[0] == "clear":
++                    after = node("clear", after)
++                elif x[0] == "if":
++                    after = node("any", [link(x[1], after, labels), link(x[2], after, labels)])
++                elif x[0] == "match":
++                    done = {}
++                    arms = {v: done.setdefault(id(b), None) or done.__setitem__(id(b), link(b, after, labels)) or done[id(b)] for v, b in x[2].items()}
++                    other = link(x[3], after, labels)
++                    after = node("r", arms, other) if x[1] == "r" else node("any", [*arms.values(), other])
++                elif x[1][0] == "l":
++                    head = node("any", None)
++                    NODES[head] = ("any", [link(x[2], head, {**labels, x[1]: head})])
++                    after = head
++                else:
++                    after = link(x[2], after, {**labels, x[1]: after})
++            return after
++
++        entry = link(parse(lambda x: False), -1, {})
++        NODES.append(("fell",))
++
++        def reach(n, r):
++            """The blocks, with the value of `r` there, that can come next."""
++            found, seen, todo = set(), set(), [(n, r)]
++            while todo:
++                n, r = q = todo.pop()
++                if q in seen:
++                    continue
++                seen.add(q)
++                x = NODES[n]
++                assert x[0] != "fell", f"{self.start:x}: a path falls out of the function"
++                if x[0] == "mark":
++                    found.add((x[1], x[2], r))
++                elif x[0] == "clear":
++                    todo.append((x[1], 0))
++                elif x[0] == "any":
++                    todo.extend((y, r) for y in x[1])
++                elif x[0] == "r":
++                    todo.append((x[1].get(r, x[2]), r))
++            return found
++
++        todo, seen = [], set()
++        for want, r in [(self.start, 0), *self.resume.items()]:
++            got = reach(entry, r)
++            assert {a for a, _, _ in got} == {want}, f"{self.start:x}: resuming at {want:x} goes elsewhere"
++            todo.extend(got)
++        while todo:
++            state = todo.pop()
++            if state in seen:
++                continue
++            seen.add(state)
++            got = reach(state[1], state[2])
++            want = {s for s in self.expect(self.blocks[state[0]]) if s in self.blocks}
++            assert {a for a, _, _ in got} == want, f"{self.start:x}: after {state[0]:x} with r = {state[2]}"
++            todo.extend(got)
++
++    def expect(self, b):
++        """Successors as the instructions have them, not as the planner sees them."""
++        if not b.ins or b.next not in ("jump", "call", "ret"):
++            return set() if b.next == "stop" else {b.after}
++        i = b.ins[-1]
++        t = target(i)
++        if i.mnemonic == "ret":
++            return set()
++        if i.mnemonic == "call":
++            return {b.after} if t is None or t in self.compiled else set()
++        if i.mnemonic == "jmp":
++            return set(b.to) if t is None else {t}
++        return {t, b.after}
++
+     def text(self):
+         if self.structured:
+             self.tree("entry")
+@@ -703,6 +862,9 @@ class Function:
+                 self.block(b)
+                 self.out("}")
+             self.out("_ => return left, } }")
++        if self.structured:
++            self.check()
++        self.lines = [line for line in self.lines if not line.startswith("//@")]
+         regs = [r for r in REGS if r in self.dirty]
+         save = " ".join(f"cpu.regs[{R32[r]}] = {r};" for r in regs)
+         load = " ".join(f"{r} = cpu.regs[{i}];" for i, r in enumerate(REGS)) + " [fk, fa, fb, ck, ca, cb] = cpu.lazy;"
+@@ -719,11 +881,11 @@ def fuzz_cases(p, functions):
+     for f in functions:
+         for b in f.blocks.values():
+             for i in b.ins:
+-                if i.mnemonic in ("call", "ret", "jmp", "loop", "jecxz") or bytes(i.bytes) in seen or i.prefix[1] or i.prefix[0]:
++                if i.mnemonic in ("call", "ret", "jmp", "loop", "jecxz") or bytes(i.bytes) in seen or i.prefix[1]:
+                     continue
+                 mem = next((o for o in i.operands if o.type == X.X86_OP_MEM), None)
+                 raw = bytes(i.bytes)
+-                op = raw[1] if raw[0] == 0x66 else raw[0]
++                op = raw[1] if raw[0] in (0x66, 0xF2, 0xF3) else raw[0]
+                 # Same shape: same opcode bytes, operands and small constants.
+                 key = (i.mnemonic, i.op_str if not mem else (op, i.op_str.split("[")[0], mem.mem.base, mem.mem.index, mem.mem.scale, i.op_str.split("]")[1], raw[1:2])) if not is_jcc(i) else i.mnemonic
+                 if key in seen:
+@@ -755,11 +917,12 @@ def main():
+     a.add_argument("exe")
+     a.add_argument("--profile", action="append", required=True)
+     a.add_argument("--out", required=True)
+-    a.add_argument("--cover", type=float, default=0.999, help="share of profiled instructions to cover")
++    a.add_argument("--cover", type=float, default=1, help="share of profiled instructions to cover")
++    a.add_argument("--least", type=int, default=1, help="skip functions with fewer profiled instructions than this")
+     a.add_argument("--fuzz", action="store_true", help="add one test function per instruction shape")
+     args = a.parse_args()
+     p = Program(args.exe)
+-    hits, edges, called = collections.Counter(), collections.defaultdict(set), set()
++    hits, edges, called, jumped = collections.Counter(), collections.defaultdict(set), set(), set()
+     for path in args.profile:
+         for line in open(path):
+             f = line.split()
+@@ -772,8 +935,13 @@ def main():
+                 continue
+             if i.mnemonic == "call":
+                 called.add(dst)
+-            elif i.mnemonic == "jmp" and target(i) is None:
++                continue
++            jumped.add(dst)
++            if i.mnemonic == "jmp" and target(i) is None:
+                 edges[src].add(dst)
++    # A profile made with translated code has no edge for a call from there.
++    # Its target still shows: aligned, after padding, and never jumped to.
++    called.update(s for s in hits if s % 16 == 0 and s not in jumped and p.inside(s) and p.code(s - 1, 1) in (b"\x90", b"\xcc", b"\xc3"))
+     starts = sorted(s for s in called if p.inside(s))
+     heat = collections.Counter()
+     for at, n in hits.items():
+@@ -782,7 +950,7 @@ def main():
+             heat[starts[k]] += n
+     total, done, chosen = sum(hits.values()), 0, []
+     for start, n in heat.most_common():
+-        if done >= total * args.cover:
++        if done >= total * args.cover or n < args.least:
+             break
+         chosen.append(start)
+         done += n
+@@ -800,8 +968,17 @@ def main():
+     covered = sum(hits[i.address] for f in made for b in f.blocks.values() for i in b.ins)
+     with open(args.out, "w") as out:
+         out.write(f"pub(super) const CODE: (u32, u32, u64) = ({p.start:#x}, {p.size & ~3:#x}, {p.hash():#x});\n")
+-        for f in made:
+-            out.write(f.text())
++        # Several modules, so that rustc can work on them at the same time.
++        # Neighbours in the program stay together.
++        part, size = 0, PART
++        for f in sorted(made, key=lambda f: f.start):
++            if size >= PART:
++                out.write(f"{'}' if part else ''}\npub(super) use p{part}::*;\nmod p{part} {{\nuse super::*;\n")
++                part, size = part + 1, 0
++            n = sum(len(b.ins) for b in f.blocks.values())
++            size += n
++            out.write(("#[inline]\n" if n <= INLINE else "") + "pub(super) " + f.text())
++        out.write("}\n")
+         out.write("pub(super) static FUNCTIONS: &[Run] = &[" + ", ".join(f"f_{s:x}" for s in chosen) + "];\n")
+         out.write("pub(super) static ENTRIES: &[(u32, u16, u16)] = &[" + ", ".join(f"({at:#x}, {n}, {r})" for at, (n, r) in sorted(entries.items())) + "];\n")
+         out.write(fuzz_cases(p, made) if args.fuzz else "pub(super) static CASES: &[(&[u8], Run, i32, i32, u32, u32)] = &[];\n")

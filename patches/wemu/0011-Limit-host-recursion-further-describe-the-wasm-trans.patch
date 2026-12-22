@@ -1,0 +1,45 @@
+From 9a2e46e9f1cad4921442c722105db23edd79f789 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:09:39 +0800
+Subject: [PATCH 11/13] Limit host recursion further; describe the wasm
+ translator
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ AOT_GUIDE.md  | 12 ++++++++++++
+ src/native.rs |  2 +-
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/AOT_GUIDE.md b/AOT_GUIDE.md
+index e848b62..ea28720 100644
+--- a/AOT_GUIDE.md
++++ b/AOT_GUIDE.md
+@@ -174,3 +174,15 @@ Use the same 3DOX and model for ARM comparisons. Native and handheld rendering a
+ The [ARM linker](tools/aot/arm/code.ld) places at most 256 KiB of executable code at `0x27c00000`. [The loader](src/handheld/aot.rs) validates the 96-byte header, sorted entry table, addresses, lengths and hashes, then publishes the code with cache maintenance. Keep the target ABI synchronized. Rebuild sidecars after changes to the shared CPU. Run the [ordinary regression gates](AGENTS.md) for CPU, memory or scheduling changes.
+ 
+ Both ARM builds pass `-Ctarget-feature=-strict-align` to the player or specialization crate. 3DOS sets SCTLR.U and clears SCTLR.A. Ordinary guest RAM supports unaligned halfword and single-word transfers. Keep Rust pointer accesses unaligned-safe. Device registers, synchronization and multiple-word transfers have stricter rules. See [ARM11 MPCore TRM, section 4.2](https://documentation-service.arm.com/static/5e8e1cd9fd977155116a4a7a#page=198). Nightly rustc warns about this LLVM feature. Check the generated instructions and rerun the fixtures after toolchain changes.
++
++## WebAssembly: native functions in the main module
++
++`tools/native_wasm.py` is separate from the block compiler above. WebAssembly cannot map code at run time, so it turns whole guest functions into Rust, which is compiled into the module with the `native` feature. It needs capstone and pefile.
++
++```sh
++cargo build --release --target wasm32-unknown-unknown --features hot   # wemu_hot(handle, 1) starts, wemu_hot(handle, 9) reports to the blob
++python3 tools/native_wasm.py game.exe --profile a.trace --profile b.trace --out "$private/hot.rs" --cover 0.9995 --fuzz
++WEMU_NATIVE="$private/hot.rs" cargo build --release --target wasm32-unknown-unknown --features native
++```
++
++This is a second implementation of the common instructions, so three checks guard it. The translator walks all emitted control flow and stops at any difference from the program. `wemu_check_native` compares each instruction shape with `Cpu::step` on random input (generate with `--fuzz`, call it before the program runs). A replay must end with equal instruction counts, memory and pictures in both builds. Code is used only if the hash of the loaded code section matches; self-modifying programs are not supported. The generated file and the module contain translated program code: keep both private.
+diff --git a/src/native.rs b/src/native.rs
+index 63da6e1..5791ca4 100644
+--- a/src/native.rs
++++ b/src/native.rs
+@@ -240,7 +240,7 @@ impl Cpu {
+     fn run_native_from(&mut self, first: (Run, u32), memory: &mut Memory, budget: u64) -> u32 {
+         // Guest recursion is host recursion here: start over, with an empty
+         // host stack, whenever the guest stack has grown this much.
+-        const DEPTH: u32 = 0x4000;
++        const DEPTH: u32 = 0x1000;
+         let budget = budget.min(u32::MAX as u64) as u32;
+         self.memory = memory;
+         unsettle(self);

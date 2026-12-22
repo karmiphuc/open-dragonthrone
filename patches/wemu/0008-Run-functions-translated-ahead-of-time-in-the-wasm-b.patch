@@ -1,0 +1,1286 @@
+From 9bdc3d5d0114e257a0a3755e9276d3684f313105 Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:20:20 +0800
+Subject: [PATCH 08/13] Run functions translated ahead of time in the wasm
+ build
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Cargo.toml           |   1 +
+ src/cpu.rs           |  21 ++
+ src/lib.rs           |  16 +
+ src/native.rs        | 322 +++++++++++++++++
+ src/wasm_exports.rs  |  14 +
+ tools/native_wasm.py | 817 +++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 1191 insertions(+)
+ create mode 100644 src/native.rs
+ create mode 100644 tools/native_wasm.py
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 3d7fac3..7a41031 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,6 +13,7 @@ wasm-dom = []
+ aot-profile = ["dep:sha2"]
+ lab = []
+ hot = []
++native = []
+ aot = ["dep:sha2", "dep:libloading"]
+ 
+ [lints.rust]
+diff --git a/src/cpu.rs b/src/cpu.rs
+index 7e2a7a8..0f1f666 100644
+--- a/src/cpu.rs
++++ b/src/cpu.rs
+@@ -123,6 +123,11 @@ impl Flags {
+     }
+ }
+ 
++/// Translated program code for the wasm build; see tools/native_wasm.py.
++#[cfg(feature = "native")]
++#[path = "native.rs"]
++mod native;
++
+ #[derive(Clone)]
+ pub struct Cpu {
+     regs: [u32; 8],
+@@ -135,6 +140,14 @@ pub struct Cpu {
+     x87_control: u16,
+     x87_status: u16,
+     mxcsr: u32,
++    #[cfg(feature = "native")]
++    lazy: native::Lazy,
++    #[cfg(feature = "native")]
++    floor: u32,
++    #[cfg(feature = "native")]
++    memory: *mut Memory,
++    #[cfg(feature = "native")]
++    native: &'static [u16],
+     #[cfg(debug_assertions)]
+     debug_call_stack: Vec<DebugCallFrame>,
+ }
+@@ -302,6 +315,14 @@ impl Cpu {
+             x87_control: 0x037f,
+             x87_status: 0,
+             mxcsr: MXCSR_DEFAULT,
++            #[cfg(feature = "native")]
++            lazy: [0; 6],
++            #[cfg(feature = "native")]
++            floor: 0,
++            #[cfg(feature = "native")]
++            memory: core::ptr::null_mut(),
++            #[cfg(feature = "native")]
++            native: &[],
+             #[cfg(debug_assertions)]
+             debug_call_stack: Vec::new(),
+         }
+diff --git a/src/lib.rs b/src/lib.rs
+index 7e652ec..85aa0fd 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -979,6 +979,10 @@ impl Emulator {
+         )?;
+ 
+         self.cpu = Cpu::new();
++        #[cfg(feature = "native")]
++        if !self.cpu.enable_native(&self.memory) {
++            eprintln!("translated code is for another program and stays off");
++        }
+         self.cpu.eip = exe_entry;
+         self.cpu.set_reg(cpu::Reg::Esp, stack_top);
+         self.cpu.set_reg(cpu::Reg::Ebp, stack_top);
+@@ -1790,6 +1794,18 @@ impl Emulator {
+                     continue;
+                 }
+             }
++            #[cfg(all(feature = "native", feature = "lab"))]
++            let native = !self.lab.on;
++            #[cfg(all(feature = "native", not(feature = "lab")))]
++            let native = true;
++            #[cfg(feature = "native")]
++            if native {
++                let retired = self.cpu.run_native(&mut self.memory, end - insns);
++                if retired != 0 {
++                    insns += u64::from(retired);
++                    continue;
++                }
++            }
+             #[cfg(feature = "lab")]
+             let lab_call = self.lab.on && self.lab.before(&self.cpu);
+             let outcome = match self.cpu.step(&mut self.memory) {
+diff --git a/src/native.rs b/src/native.rs
+new file mode 100644
+index 0000000..afd3530
+--- /dev/null
++++ b/src/native.rs
+@@ -0,0 +1,322 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Runs functions that tools/native_wasm.py translated ahead of time.
++//!
++//! The translation is not part of this repository: it holds program code. It
++//! works directly on the interpreter's Cpu and retires the same instructions
++//! one for one, so a batch ends at the same instruction with or without it.
++//! A function may stop at any block; whatever it leaves is ordinary state.
++#![allow(
++    unused_variables,
++    unused_mut,
++    unused_assignments,
++    unused_parens,
++    unused_labels,
++    unreachable_code,
++    non_snake_case
++)]
++use super::*;
++
++type Run = fn(&mut Cpu, u32, u32) -> u32;
++
++include!(env!("WEMU_NATIVE"));
++
++/// Condition flags by their last writer: kind and operands for all flags but
++/// carry, then the same for carry, which INC and DEC leave alone.
++/// Kinds: 0 holds the flags word itself (carry: bit 0 of the operand), 0x10 a
++/// result and the overflow bit, 0x20 a sum, 0x30 a difference. Bits 0..2 are
++/// the width, bit 2 the carry that went in. Bit 8 replaces overflow by bit 9.
++pub(super) type Lazy = [u32; 6];
++
++#[inline(always)]
++fn r8(p: u32) -> u32 {
++    unsafe { core::ptr::read(p as usize as *const u8) as u32 }
++}
++#[inline(always)]
++fn r16(p: u32) -> u32 {
++    unsafe { core::ptr::read_unaligned(p as usize as *const u16) as u32 }
++}
++#[inline(always)]
++fn r32(p: u32) -> u32 {
++    unsafe { core::ptr::read_unaligned(p as usize as *const u32) }
++}
++#[inline(always)]
++fn w8(p: u32, v: u32) {
++    unsafe { core::ptr::write(p as usize as *mut u8, v as u8) }
++}
++#[inline(always)]
++fn w16(p: u32, v: u32) {
++    unsafe { core::ptr::write_unaligned(p as usize as *mut u16, v as u16) }
++}
++#[inline(always)]
++fn w32(p: u32, v: u32) {
++    unsafe { core::ptr::write_unaligned(p as usize as *mut u32, v) }
++}
++#[inline(always)]
++fn rf64(p: u32) -> f64 {
++    f64::from_bits(r32(p) as u64 | (r32(p.wrapping_add(4)) as u64) << 32)
++}
++#[inline(always)]
++fn wf64(p: u32, v: f64) {
++    let bits = v.to_bits();
++    w32(p, bits as u32);
++    w32(p.wrapping_add(4), (bits >> 32) as u32);
++}
++
++#[inline(always)]
++fn carry_now(k: u32, a: u32, b: u32) -> bool {
++    let mask = u32::MAX >> [24, 16, 0, 0][(k & 3) as usize];
++    let c = k >> 2 & 1;
++    match k & 0xf0 {
++        0x20 => a as u64 + b as u64 + c as u64 > mask as u64,
++        0x30 if c != 0 => a <= b,
++        0x30 => a < b,
++        _ => a != 0,
++    }
++}
++
++/// The flags word without carry.
++#[inline(always)]
++fn word_now(k: u32, a: u32, b: u32) -> u32 {
++    let bits = [8, 16, 32, 32][(k & 3) as usize];
++    let c = k >> 2 & 1;
++    let (res, aux, over) = match k & 0xf0 {
++        0x10 => (a, 0, b & 1),
++        0x20 => {
++            let res = a.wrapping_add(b).wrapping_add(c);
++            (res, (a ^ b ^ res) & 0x10, (!(a ^ b) & (a ^ res)) >> (bits - 1) & 1)
++        }
++        0x30 => {
++            let res = a.wrapping_sub(b).wrapping_sub(c);
++            (res, (a ^ b ^ res) & 0x10, ((a ^ b) & (a ^ res)) >> (bits - 1) & 1)
++        }
++        _ => {
++            let over = if k & 0x100 != 0 { k >> 9 & 1 } else { a >> 11 & 1 };
++            return a & (FLAG_ZF | FLAG_SF | FLAG_PF | FLAG_AF) | over << 11;
++        }
++    };
++    let over = if k & 0x100 != 0 { k >> 9 & 1 } else { over };
++    let res = res << (32 - bits) >> (32 - bits);
++    u32::from(res == 0) << 6
++        | res >> (bits - 1) << 7
++        | u32::from((res as u8).count_ones() & 1 == 0) << 2
++        | aux
++        | over << 11
++}
++
++/// Even condition codes only; the caller negates for the odd ones.
++#[inline(always)]
++fn cond_now(cc: u32, fk: u32, fa: u32, fb: u32, ck: u32, ca: u32, cb: u32) -> bool {
++    if cc == 2 {
++        return carry_now(ck, ca, cb);
++    }
++    let word = word_now(fk, fa, fb);
++    let (zero, sign, over) = (word & FLAG_ZF != 0, word & FLAG_SF != 0, word & FLAG_OF != 0);
++    match cc {
++        0 => over,
++        4 => zero,
++        6 => zero || carry_now(ck, ca, cb),
++        8 => sign,
++        10 => word & FLAG_PF != 0,
++        12 => sign != over,
++        _ => zero || sign != over,
++    }
++}
++
++#[inline(never)]
++fn cond(cc: u32, fk: u32, fa: u32, fb: u32, ck: u32, ca: u32, cb: u32) -> bool {
++    cond_now(cc, fk, fa, fb, ck, ca, cb)
++}
++
++#[inline(never)]
++fn carry(k: u32, a: u32, b: u32) -> bool {
++    carry_now(k, a, b)
++}
++
++fn unsettle(cpu: &mut Cpu) {
++    let word = cpu.flags.word();
++    cpu.lazy = [0, word, 0, 0, word & FLAG_CF, 0];
++}
++
++fn settle(cpu: &mut Cpu) {
++    let [fk, fa, fb, ck, ca, cb] = cpu.lazy;
++    let word = word_now(fk, fa, fb) | u32::from(carry_now(ck, ca, cb));
++    cpu.flags = Flags::from_word(cpu.flags.control | 2 | word);
++}
++
++/// One instruction in the interpreter. False leaves it for the interpreter to
++/// run again, and to report.
++#[inline(never)]
++fn step(cpu: &mut Cpu, at: u32, next: u32) -> bool {
++    settle(cpu);
++    cpu.eip = at;
++    let memory = unsafe { &mut *cpu.memory };
++    let done = matches!(cpu.step(memory), Ok(StepOutcome::Continue)) && cpu.eip == next;
++    if !done {
++        cpu.eip = at;
++    }
++    unsettle(cpu);
++    done
++}
++
++#[inline(always)]
++fn find(cpu: &Cpu) -> Option<(Run, u32)> {
++    let slot = *cpu.native.get(cpu.eip.wrapping_sub(CODE.0) as usize)?;
++    let (_, function, r) = ENTRIES[(slot as usize).checked_sub(1)?];
++    Some((FUNCTIONS[function as usize], r as u32))
++}
++
++/// An indirect guest call, made as a host call when its target is translated.
++#[inline(never)]
++fn call(cpu: &mut Cpu, left: u32) -> u32 {
++    match find(cpu) {
++        Some((run, r)) if cpu.regs[Reg::Esp as usize] >= cpu.floor => run(cpu, left, r),
++        _ => left,
++    }
++}
++
++impl Cpu {
++    /// Turn the translation on if this is the program it was made from.
++    pub fn enable_native(&mut self, memory: &Memory) -> bool {
++        let (start, size, expected) = CODE;
++        self.native = &[];
++        if memory.check_range(start, size as usize, "read").is_err() {
++            return false;
++        }
++        let mut hash = 0xcbf2_9ce4_8422_2325u64;
++        for at in (start..start + size).step_by(4) {
++            hash = (hash ^ r32(at) as u64).wrapping_mul(0x100_0000_01b3);
++        }
++        if hash != expected {
++            return false;
++        }
++        let mut slots = vec![0; size as usize];
++        for (slot, (at, _, _)) in ENTRIES.iter().enumerate() {
++            slots[(at - start) as usize] = slot as u16 + 1;
++        }
++        self.native = Vec::leak(slots);
++        true
++    }
++
++    /// Run translated code from here on. Returns the instructions retired.
++    #[inline(always)]
++    pub fn run_native(&mut self, memory: &mut Memory, budget: u64) -> u32 {
++        match find(self) {
++            Some(first) => self.run_native_from(first, memory, budget),
++            None => 0,
++        }
++    }
++
++    #[inline(never)]
++    fn run_native_from(&mut self, first: (Run, u32), memory: &mut Memory, budget: u64) -> u32 {
++        // Guest recursion is host recursion here: start over, with an empty
++        // host stack, whenever the guest stack has grown this much.
++        const DEPTH: u32 = 0x4000;
++        let budget = budget.min(u32::MAX as u64) as u32;
++        self.memory = memory;
++        unsettle(self);
++        let (mut left, mut next) = (budget, Some(first));
++        while let Some((run, r)) = next {
++            self.floor = self.regs[Reg::Esp as usize].saturating_sub(DEPTH);
++            let before = left;
++            left = run(self, left, r);
++            if left == before {
++                break;
++            }
++            next = find(self);
++        }
++        settle(self);
++        budget - left
++    }
++
++    /// Compare every translated instruction shape with `step` on random state.
++    pub fn check_native(&mut self, memory: &mut Memory, rounds: u32, mut seed: u64) -> String {
++        const CODE_AT: u32 = 0x0001_0000;
++        const DATA: u32 = 0x0002_0000;
++        const SIZE: u32 = 0x1000;
++        let mut out = String::new();
++        let mut random = || {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            (seed >> 16) as u32
++        };
++        let saved = self.clone();
++        let mut runs = 0u64;
++        for (index, &(code, run, base, scaled, scale, disp)) in CASES.iter().enumerate() {
++            let mut bad = false;
++            for _ in 0..rounds {
++                if bad {
++                    break;
++                }
++                let mut value = || match random() % 6 {
++                    0 => random() % 4,
++                    1 => 0u32.wrapping_sub(random() % 4),
++                    2 => 0x8000_0000u32.wrapping_add(random() % 4).wrapping_sub(2),
++                    3 => (random() % 0x200).wrapping_mul(0x80),
++                    _ => random(),
++                };
++                let mut regs: [u32; 8] = core::array::from_fn(|_| value());
++                regs[4] = DATA + 0x800 + random() % 0x100;
++                regs[5] = DATA + 0x400 + random() % 0x100;
++                let place = DATA + 0x100 + random() % (SIZE - 0x200);
++                if scaled >= 0 && scaled != base {
++                    regs[scaled as usize] = random() % 0x40;
++                }
++                if base >= 0 && base != scaled {
++                    let index = if scaled >= 0 { regs[scaled as usize].wrapping_mul(scale) } else { 0 };
++                    regs[base as usize] = place.wrapping_sub(disp).wrapping_sub(index);
++                } else if scaled >= 0 {
++                    let times = scale + u32::from(base == scaled);
++                    regs[scaled as usize] = place.wrapping_sub(disp) / times;
++                }
++                for at in (DATA..DATA + SIZE).step_by(4) {
++                    w32(at, if at & 4 == 0 { random() } else { random() % 8 });
++                }
++                for (i, byte) in code.iter().enumerate() {
++                    w8(CODE_AT + i as u32, *byte as u32);
++                }
++                let data = memory.read_bytes(DATA, SIZE as usize).unwrap();
++                let mut start = saved.clone();
++                start.regs = regs;
++                start.eip = CODE_AT;
++                start.flags = Flags::from_word(random() & ARITHMETIC_FLAGS | 0x202);
++                start.x87 = (0..3).map(|_| random() as i32 as f64 / 64.0).collect();
++                start.x87_control = 0x37f | (random() as u16 & 0xc00);
++                let mut old = start.clone();
++                let stepped = old.step(memory).is_ok();
++                let old_data = memory.read_bytes(DATA, SIZE as usize).unwrap();
++                memory.write_bytes(DATA, &data).unwrap();
++                let mut new = start.clone();
++                new.memory = memory;
++                unsettle(&mut new);
++                let left = run(&mut new, 1, 0);
++                settle(&mut new);
++                let new_data = memory.read_bytes(DATA, SIZE as usize).unwrap();
++                runs += 1;
++                let same = if stepped {
++                    left == 0
++                        && old.regs == new.regs
++                        && old.eip == new.eip
++                        && old.flags.word() == new.flags.word()
++                        && old_data == new_data
++                        && old.x87_control == new.x87_control
++                        && old.x87_status == new.x87_status
++                        && old.x87.iter().map(|v| v.to_bits()).eq(new.x87.iter().map(|v| v.to_bits()))
++                } else {
++                    // A fault must leave the instruction to the interpreter.
++                    left == 1 && new.eip == CODE_AT && new.regs == regs && new_data == data
++                };
++                if !same {
++                    bad = true;
++                    out.push_str(&format!(
++                        "case {index} {code:02x?} stepped {stepped} left {left}\n  start {:08x?} {:x}\n  want  {:08x?} {:x} {:x}\n  got   {:08x?} {:x} {:x} data {}\n",
++                        start.regs, start.flags.word(), old.regs, old.eip, old.flags.word(), new.regs, new.eip, new.flags.word(), old_data == new_data
++                    ));
++                }
++            }
++        }
++        *self = saved;
++        out.push_str(&format!("{} shapes, {runs} comparisons\n", CASES.len()));
++        out
++    }
++}
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index da50320..50530f3 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -921,6 +921,20 @@ pub unsafe extern "C" fn wemu_call_guest(
+     finish_i32(wasm, result)
+ }
+ 
++/// Compare translated instructions with the interpreter on random input. The
++/// report goes to the blob; its length is returned.
++#[cfg(feature = "native")]
++#[no_mangle]
++pub unsafe extern "C" fn wemu_check_native(handle: u32, rounds: u32, seed: u32) -> u32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return 0;
++    };
++    let emu = &mut wasm.emu;
++    let report = emu.cpu.check_native(&mut emu.memory, rounds, u64::from(seed) | 1 << 40);
++    wasm.last_blob = report.into_bytes();
++    wasm.last_blob.len() as u32
++}
++
+ /// 1 starts counting, 0 stops; 9 leaves the report in the blob.
+ #[cfg(feature = "hot")]
+ #[no_mangle]
+diff --git a/tools/native_wasm.py b/tools/native_wasm.py
+new file mode 100644
+index 0000000..b3a02c1
+--- /dev/null
++++ b/tools/native_wasm.py
+@@ -0,0 +1,817 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++"""Translate the hot functions of one PE32 program to Rust for the wasm build.
++
++The output contains translated program code: keep it in an ignored folder and
++build with `WEMU_NATIVE=<file> cargo build --features native`. Every function
++works on the interpreter's own Cpu, counts instructions exactly, and may stop
++at any block, from where the interpreter carries on. An instruction that this
++file does not know is handed to `Cpu::step`.
++"""
++import argparse, bisect, collections, sys, threading
++
++import capstone
++import pefile
++from capstone import x86_const as X
++
++REGS = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
++R32 = {n: i for i, n in enumerate(REGS)}
++R16 = {n: i for i, n in enumerate(["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"])}
++R8 = {n: i for i, n in enumerate(["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"])}
++SEGMENT = {0x26: 0, 0x2E: 1, 0x36: 2, 0x3E: 3, 0x64: 4, 0x65: 5}
++CC = {"o": 0, "no": 1, "b": 2, "ae": 3, "e": 4, "ne": 5, "be": 6, "a": 7, "s": 8, "ns": 9, "p": 10, "np": 11, "l": 12, "ge": 13, "le": 14, "g": 15}
++MASK = {8: "0xff", 16: "0xffff", 32: "0xffffffff"}
++WIDTH = {8: 0, 16: 1, 32: 2}
++# Lazy flag kinds, shared with src/native.rs.
++RAW, RES, ADD, SUB = 0, 0x10, 0x20, 0x30
++FLAGS = ["fk", "fa", "fb", "ck", "ca", "cb"]
++STOP = {"int3", "int", "hlt", "in", "out", "insb", "insd", "outsb", "outsd", "iretd", "into", "retf", "ljmp", "lcall", "bound", "arpl", "ud2"}
++
++
++class Program:
++    def __init__(self, path):
++        raw = open(path, "rb").read()
++        pe = pefile.PE(data=raw, fast_load=True)
++        self.base = pe.OPTIONAL_HEADER.ImageBase
++        self.image = pe.get_memory_mapped_image(ImageBase=self.base)
++        code = [s for s in pe.sections if s.Characteristics & 0x20000000]
++        if len(code) != 1 or code[0].Characteristics & 0x80000000:
++            raise SystemExit("expected one read-only code section")
++        self.start = self.base + code[0].VirtualAddress
++        self.size = min(code[0].Misc_VirtualSize, code[0].SizeOfRawData)
++        self.end = self.start + self.size
++        self.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
++        self.md.detail = True
++        self.cache = {}
++
++    def code(self, at, n):
++        return bytes(self.image[at - self.base : at - self.base + n])
++
++    def u32(self, at):
++        return int.from_bytes(self.code(at, 4), "little") if self.base <= at < self.base + len(self.image) - 4 else 0
++
++    def inside(self, at):
++        return self.start <= at < self.end
++
++    def ins(self, at):
++        if at not in self.cache:
++            self.cache[at] = next(self.md.disasm(self.code(at, 15), at, 1), None) if self.inside(at) else None
++        return self.cache[at]
++
++    def hash(self):
++        value = 0xCBF29CE484222325
++        for i in range(self.start, self.start + (self.size & ~3), 4):
++            value = ((value ^ self.u32(i)) * 0x100000001B3) & (1 << 64) - 1
++        return value
++
++
++def is_jcc(i):
++    return i.mnemonic[0] == "j" and i.mnemonic != "jmp" or i.mnemonic in ("loop", "loope", "loopne")
++
++
++def target(i):
++    return i.operands[0].imm & 0xFFFFFFFF if i.operands and i.operands[0].type == X.X86_OP_IMM else None
++
++
++class Block:
++    def __init__(self, at):
++        self.at, self.ins, self.next, self.to = at, [], None, []
++
++
++def discover(p, start, functions, edges):
++    """The blocks of one function: everything reachable by direct jumps."""
++    leaders, todo, seen, jumps = {start}, [start], {}, {}
++    while todo:
++        at = todo.pop()
++        while at not in seen:
++            i = p.ins(at)
++            if i is None or i.mnemonic in STOP:
++                seen[at] = None
++                leaders.add(at)
++                break
++            seen[at] = i
++            m, after = i.mnemonic, at + i.size
++            if m == "call":
++                leaders.add(after)
++            elif m == "ret":
++                break
++            elif m == "jmp" or is_jcc(i):
++                t = target(i)
++                if t is not None:
++                    out = [t]
++                else:
++                    out, op = set(edges.get(at, ())), i.operands[0]
++                    if op.type == X.X86_OP_MEM and op.mem.index and op.mem.scale == 4 and not op.mem.base:
++                        table = op.mem.disp & 0xFFFFFFFF
++                        while (t := p.u32(table)) and p.inside(t) and start - 0x4000 < t < start + 0x20000 and len(out) < 1024:
++                            out.add(t)
++                            table += 4
++                    out = sorted(out)
++                jumps[at] = out = [t for t in out if p.inside(t) and (t == start or t not in functions)]
++                leaders.update(out)
++                todo.extend(out)
++                if m == "jmp":
++                    break
++                leaders.add(after)
++            at = after
++    blocks = {}
++    for at in sorted(leaders):
++        if at not in seen:
++            continue
++        b = blocks[at] = Block(at)
++        while True:
++            i = seen.get(at)
++            if i is None:
++                b.next = "stop"
++                break
++            b.ins.append(i)
++            at += i.size
++            if i.address in jumps:
++                b.to = [t for t in jumps[i.address] if t in seen]
++                b.next = "jump"
++                break
++            if i.mnemonic in ("call", "ret"):
++                b.next = i.mnemonic
++                break
++            if at in leaders:
++                b.next = "fall"
++                break
++        b.after = at
++    for b in blocks.values():
++        out = list(b.to)
++        if b.next in ("fall", "call") or b.next == "jump" and is_jcc(b.ins[-1]):
++            if b.after in blocks:
++                out.append(b.after)
++        b.out = list(dict.fromkeys(out))
++    # Decoding may have split a block that no kept edge reaches.
++    live, todo = set(), [start]
++    while todo:
++        at = todo.pop()
++        if at not in live:
++            live.add(at)
++            todo.extend(blocks[at].out)
++    return {at: b for at, b in blocks.items() if at in live}
++
++
++def order(succ, root):
++    post, seen, stack = [], {root}, [(root, iter(succ[root]))]
++    while stack:
++        node, it = stack[-1]
++        for s in it:
++            if s not in seen:
++                seen.add(s)
++                stack.append((s, iter(succ[s])))
++                break
++        else:
++            post.append(node)
++            stack.pop()
++    return post[::-1]
++
++
++def dominators(succ, root):
++    rpo = order(succ, root)
++    index = {n: i for i, n in enumerate(rpo)}
++    pred = collections.defaultdict(list)
++    for n in rpo:
++        for s in succ[n]:
++            pred[s].append(n)
++    idom, changed = {root: root}, True
++    while changed:
++        changed = False
++        for n in rpo[1:]:
++            new = None
++            for q in pred[n]:
++                if q in idom:
++                    if new is None:
++                        new = q
++                        continue
++                    a, b = q, new
++                    while a != b:
++                        while index[a] > index[b]:
++                            a = idom[a]
++                        while index[b] > index[a]:
++                            b = idom[b]
++                    new = a
++            if idom.get(n) != new:
++                idom[n], changed = new, True
++    return index, pred, idom
++
++
++def dominates(idom, a, b, root):
++    while b != a and b != root:
++        b = idom[b]
++    return a == b
++
++
++class Function:
++    def __init__(self, p, start, blocks, compiled, numbers):
++        self.p, self.start, self.blocks = p, start, blocks
++        self.compiled, self.numbers = compiled, numbers
++        self.lines = []
++        self.dirty = set()
++        self.flags = False
++        self.plan()
++
++    # -------------------------------------------------------- control flow
++    def plan(self):
++        root, succ = self.start, {at: b.out for at, b in self.blocks.items()}
++        index, pred, idom = dominators(succ, root)
++        loops, self.structured = {}, True
++        for n in index:
++            for s in succ[n]:
++                if index[s] <= index[n]:
++                    if not dominates(idom, s, n, root):
++                        self.structured = False
++                        continue
++                    body, todo = loops.setdefault(s, {s}), [n]
++                    while todo:
++                        q = todo.pop()
++                        if q not in body:
++                            body.add(q)
++                            todo.extend(pred[q])
++        # Places where execution can start again: after a call, at a loop
++        # head, and at the function itself.
++        targets = {b.after for b in self.blocks.values() if b.next == "call" and b.after in self.blocks} | set(loops) if self.structured else set(self.blocks)
++        targets.discard(root)
++        self.resume = {at: i + 1 for i, at in enumerate(sorted(targets))}
++        if not self.structured:
++            return
++        if root in loops:
++            # Entering at r = 0 falls through the head like any other loop.
++            self.resume[root] = 0
++        nest = {n: sorted((h for h in loops if n in loops[h]), key=lambda h: len(loops[h]), reverse=True) for n in succ}
++        # routes[node][r] = (destination, keep r)
++        self.routes = collections.defaultdict(dict)
++        for at, r in self.resume.items():
++            path = nest[at]
++            stops = [*path, *([] if path and path[-1] == at else [at])]
++            here = "entry"
++            for stop in stops:
++                if here != stop:
++                    self.routes[here][r] = (stop, stop in loops)
++                here = stop
++        self.routes["entry"].setdefault(0, (root, root in loops))
++        self.loops = loops
++        graph = {n: list(dict.fromkeys([*succ[n], *(d for d, _ in self.routes.get(n, {}).values())])) for n in succ}
++        graph["entry"] = list(dict.fromkeys(d for d, _ in self.routes["entry"].values()))
++        self.index, self.pred, self.idom = dominators(graph, "entry")
++        for n in graph:
++            for s in graph[n]:
++                if self.index[s] <= self.index[n] and not dominates(self.idom, s, n, "entry"):
++                    self.structured = False
++                    self.resume = {at: i + 1 for i, at in enumerate(sorted(set(self.blocks) - {root}))}
++                    return
++        self.heads = {s for n in graph for s in graph[n] if self.index[s] <= self.index[n]}
++        self.merge = {n for n in graph if sum(self.index[q] < self.index[n] for q in self.pred[n]) > 1}
++        self.children = collections.defaultdict(list)
++        for n, d in self.idom.items():
++            if n != "entry" and n in self.merge:
++                self.children[d].append(n)
++        for kids in self.children.values():
++            kids.sort(key=lambda n: -self.index[n])
++
++    def out(self, line):
++        self.lines.append(line)
++
++    def branch(self, source, dest):
++        if dest not in self.blocks:
++            self.leave(dest)
++        elif not self.structured:
++            self.out(f"pc = {self.resume.get(dest, 0)}; continue 'pc;")
++        elif self.index[dest] <= self.index[source]:
++            self.out(f"continue 'l{dest:x};")
++        elif dest in self.merge:
++            self.out(f"break 'b{dest:x};")
++        else:
++            self.tree(dest)
++
++    def tree(self, node):
++        head = node in self.heads
++        if head:
++            self.out(f"'l{node:x}: loop {{")
++        kids = self.children.get(node, [])
++        for kid in kids:
++            self.out(f"'b{kid:x}: {{")
++        self.body(node)
++        for kid in reversed(kids):
++            self.out("}")
++            self.tree(kid)
++        if head:
++            self.out("}")
++
++    def route(self, node):
++        routes = self.routes.get(node)
++        if not routes:
++            return
++        self.out("match r {" if node == "entry" else "if r != 0 { match r {")
++        group = collections.defaultdict(list)
++        for r, where in routes.items():
++            group[where].append(r)
++        for (dest, keep), rs in group.items():
++            if node == "entry" and 0 in rs:
++                continue
++            self.out(" | ".join(map(str, sorted(rs))) + " => {" + ("" if keep else "r = 0;"))
++            self.branch(node, dest)
++            self.out("}")
++        if node == "entry":
++            self.out("_ => {")
++            self.branch(node, routes[0][0])
++            self.out("} }")
++        else:
++            self.out("_ => r = 0, } }")
++
++    def body(self, node):
++        if node != "entry":
++            self.route(node)
++            self.block(self.blocks[node])
++        else:
++            self.route(node)
++
++    # -------------------------------------------------------- instructions
++    def save(self):
++        return "@SAVE@"
++
++    def leave(self, at, left="left"):
++        self.out(f"{self.save()} cpu.eip = {at:#x}; return {left};")
++
++    def get(self, name):
++        if name in R32:
++            return name
++        if name in R16:
++            return f"({REGS[R16[name]]} & 0xffff)"
++        i = R8[name]
++        return f"({REGS[i & 3]} & 0xff)" if i < 4 else f"(({REGS[i & 3]} >> 8) & 0xff)"
++
++    def put(self, name, value):
++        if name in R32:
++            self.dirty.add(name)
++            return f"{name} = {value};"
++        reg = REGS[R16[name] if name in R16 else R8[name] & 3]
++        self.dirty.add(reg)
++        if name in R16:
++            return f"{reg} = ({reg} & 0xffff0000) | (({value}) & 0xffff);"
++        if R8[name] < 4:
++            return f"{reg} = ({reg} & 0xffffff00) | (({value}) & 0xff);"
++        return f"{reg} = ({reg} & 0xffff00ff) | ((({value}) & 0xff) << 8);"
++
++    def address(self, i, op):
++        parts = []
++        mem = op.mem
++        if mem.base:
++            parts.append(i.reg_name(mem.base))
++        if mem.index:
++            index = i.reg_name(mem.index)
++            parts.append(index if mem.scale == 1 else f"(({index}) << {mem.scale.bit_length() - 1})")
++        if mem.disp or not parts:
++            parts.append(f"{mem.disp & 0xFFFFFFFF:#x}u32")
++        if i.prefix[1]:
++            parts.append(f"cpu.seg_base[{SEGMENT[i.prefix[1]]}]")
++        out = parts[0]
++        for part in parts[1:]:
++            out += f".wrapping_add({part})"
++        return out
++
++    def read(self, i, op, w):
++        """An expression for an operand, masked to its width. `p` holds the address."""
++        if op.type == X.X86_OP_REG:
++            return self.get(i.reg_name(op.reg))
++        if op.type == X.X86_OP_IMM:
++            return f"{op.imm & ((1 << w) - 1):#x}u32"
++        return f"r{w}(p)"
++
++    def write(self, i, op, w, value):
++        if op.type == X.X86_OP_REG:
++            return self.put(i.reg_name(op.reg), value)
++        return f"w{w}(p, {value});"
++
++    def set_both(self, kind, w, a, b):
++        self.flags = True
++        k = kind | WIDTH[w]
++        self.last = (kind, w)
++        self.carry = (kind, w)
++        return f"fk = {k}; fa = {a}; fb = {b}; ck = {k}; ca = {a}; cb = {b};"
++
++    def set_result(self, w, value, over="0", carry="0"):
++        self.flags = True
++        self.last = ("LOGIC" if over == "0" else RES, w)
++        self.carry = ("BIT", w)
++        return f"fk = {RES | WIDTH[w]}; fa = {value}; fb = {over}; ck = 0; ca = {carry};"
++
++    def carry_of(self):
++        if self.carry is None:
++            return "carry(ck, ca, cb)"
++        kind, w = self.carry
++        return "ca != 0" if kind == "BIT" else "ca < cb" if kind == SUB else "carry_now(ck, ca, cb)"
++
++    def cond(self, cc):
++        cc = CC[cc]
++        neg, base = cc & 1, cc & ~1
++        text = None
++        if base == 2:
++            text = self.carry_of()
++        elif self.last:
++            kind, w = self.last
++            signed = {8: "i8", 16: "i16", 32: "i32"}[w]
++            top = f"0x{1 << (w - 1):x}"
++            if kind == SUB:
++                same = self.carry == self.last and self.paired
++                text = {4: "fa == fb", 12: f"(fa as {signed}) < (fb as {signed})", 14: f"(fa as {signed}) <= (fb as {signed})",
++                        8: f"fa.wrapping_sub(fb) & {top} != 0"}.get(base)
++                if base == 6 and same:
++                    text = "fa <= fb"
++            elif kind in ("LOGIC", RES):
++                text = {4: "fa == 0", 8: f"fa & {top} != 0"}.get(base)
++                if kind == "LOGIC":
++                    text = {12: f"fa & {top} != 0", 14: f"(fa as {signed}) <= 0", 6: "fa == 0" if self.paired else None}.get(base, text)
++            elif kind == ADD:
++                text = {4: f"fa.wrapping_add(fb) & {MASK[w]} == 0", 8: f"fa.wrapping_add(fb) & {top} != 0"}.get(base)
++        if text is None:
++            text = f"{'cond_now' if self.last else 'cond'}({base}, fk, fa, fb, ck, ca, cb)"
++        return f"!({text})" if neg else text
++
++    def slow(self, i, back):
++        self.dirty.update(REGS)
++        self.flags = True
++        self.last = self.carry = None
++        self.out(f"{self.save()} if !step(cpu, {i.address:#x}, {i.address + i.size:#x}) {{ return left + {back}; }} @LOAD@")
++
++    def known(self, i, back):
++        """Emit one straight-line instruction. False means: use the interpreter."""
++        m, ops, raw = i.mnemonic, i.operands, i.bytes
++        if i.prefix[0] or i.prefix[3]:
++            return False
++        out = self.out
++        mem = next((o for o in ops if o.type == X.X86_OP_MEM), None)
++        w = ops[0].size * 8 if ops else 32
++        if m[0] == "f":
++            return self.float(i, mem)
++        if i.prefix[2] and m not in ("mov", "add", "sub", "cmp", "and", "or", "xor", "test", "inc", "dec", "shl", "shr", "sar", "neg", "not", "adc", "sbb"):
++            return False
++        if any(o.type == X.X86_OP_REG and i.reg_name(o.reg) not in R32 and i.reg_name(o.reg) not in R16 and i.reg_name(o.reg) not in R8 for o in ops):
++            return False
++        p = f"let p = {self.address(i, mem)}; " if mem and m != "lea" else ""
++        if m in ("nop", "wait", "fnop"):
++            return raw[0] in (0x90, 0x9B)
++        if m == "mov":
++            out(f"{{ {p}{self.write(i, ops[0], w, self.read(i, ops[1], w))} }}")
++            return True
++        if m == "lea":
++            out(self.put(i.reg_name(ops[0].reg), self.address(i, ops[1])))
++            return True
++        if m in ("movzx", "movsx"):
++            s = ops[1].size * 8
++            v = self.read(i, ops[1], s)
++            if m == "movsx":
++                v = f"({v}) as i{s} as i32 as u32"
++            out(f"{{ {p}{self.write(i, ops[0], w, v)} }}")
++            return True
++        if m in ("add", "sub", "cmp", "adc", "sbb"):
++            a, b = self.read(i, ops[0], w), self.read(i, ops[1], w)
++            kind = ADD if m in ("add", "adc") else SUB
++            if m in ("adc", "sbb"):
++                fn = "wrapping_add" if m == "adc" else "wrapping_sub"
++                text = f"{{ {p}let c = ({self.carry_of()}) as u32; let a = {a}; let b = {b}; let v = a.{fn}(b).{fn}(c) & {MASK[w]}; "
++                text += self.set_both(kind, w, "a", "b") + " fk |= c << 2; ck = fk; "
++                self.last = self.carry = None
++                out(text + self.write(i, ops[0], w, "v") + " }")
++                return True
++            text = f"{{ {p}let a = {a}; let b = {b}; {self.set_both(kind, w, 'a', 'b')} "
++            self.paired = True
++            if m != "cmp":
++                text += self.write(i, ops[0], w, f"a.{'wrapping_add' if m == 'add' else 'wrapping_sub'}(b){'' if w == 32 else ' & ' + MASK[w]}")
++            out(text + " }")
++            return True
++        if m in ("and", "or", "xor", "test"):
++            sign = {"and": "&", "test": "&", "or": "|", "xor": "^"}[m]
++            v = f"({self.read(i, ops[0], w)}) {sign} ({self.read(i, ops[1], w)})"
++            if m == "xor" and ops[0].type == ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg:
++                v = "0"
++            out(f"{{ {p}let v = {v}; {self.set_result(w, 'v')} {'' if m == 'test' else self.write(i, ops[0], w, 'v')} }}")
++            self.paired = True
++            return True
++        if m in ("inc", "dec"):
++            kind = ADD if m == "inc" else SUB
++            self.flags = True
++            text = f"{{ {p}let a = {self.read(i, ops[0], w)}; fk = {kind | WIDTH[w]}; fa = a; fb = 1; "
++            self.last, self.paired = (kind, w), False
++            out(text + self.write(i, ops[0], w, f"a.wrapping_{'add' if m == 'inc' else 'sub'}(1){'' if w == 32 else ' & ' + MASK[w]}") + " }")
++            return True
++        if m == "neg":
++            text = f"{{ {p}let b = {self.read(i, ops[0], w)}; {self.set_both(SUB, w, '0', 'b')} "
++            self.paired = True
++            out(text + self.write(i, ops[0], w, f"0u32.wrapping_sub(b) & {MASK[w]}") + " }")
++            return True
++        if m == "not":
++            out(f"{{ {p}let v = !({self.read(i, ops[0], w)}) & {MASK[w]}; {self.write(i, ops[0], w, 'v')} }}")
++            return True
++        if m in ("shl", "shr", "sar"):
++            top = f"0x{1 << (w - 1):x}"
++            fixed = len(ops) < 2 or ops[1].type == X.X86_OP_IMM
++            n = ((ops[1].imm if len(ops) > 1 else 1) & 31) if fixed else "n"
++            if n == 0:
++                return True
++            before = n - 1 if fixed else "(n - 1)"
++            v, c = {
++                "shl": (f"(a << {n}) & {MASK[w]}", f"((a << {before}) >> {w - 1}) & 1"),
++                "shr": (f"a >> {n}", f"(a >> {before}) & 1"),
++                "sar": (f"((a as i{w} as i32) >> {n}) as u32 & {MASK[w]}", f"(a >> {before}) & 1"),
++            }[m]
++            over = {"shl": f"((v ^ a) >> {w - 1}) & 1", "shr": f"(a >> {w - 1}) & 1", "sar": "0"}[m]
++            if fixed:
++                over = over if n == 1 else "0"
++            elif over != "0":
++                over = f"if n == 1 {{ {over} }} else {{ 0 }}"
++            text = f"{p}let a = {self.read(i, ops[0], w)}; let v = {v}; {self.set_result(w, 'v', over, c)} {self.write(i, ops[0], w, 'v')}"
++            self.paired = True
++            if fixed:
++                out(f"{{ {text} }}")
++            else:
++                out(f"{{ let n = ecx & 31; if n != 0 {{ {text} }} }}")
++                self.last = self.carry = None
++            return True
++        if m == "push":
++            if ops[0].type == X.X86_OP_REG and i.reg_name(ops[0].reg) not in R32:
++                return False
++            self.dirty.add("esp")
++            out(f"{{ {p}let v = {self.read(i, ops[0], 32)}; esp = esp.wrapping_sub(4); w32(esp, v); }}")
++            return True
++        if m == "pop":
++            if mem or i.reg_name(ops[0].reg) not in R32:
++                return False
++            self.dirty.add("esp")
++            out(f"{{ let v = r32(esp); esp = esp.wrapping_add(4); {self.put(i.reg_name(ops[0].reg), 'v')} }}")
++            return True
++        if m == "leave":
++            self.dirty.update(("esp", "ebp"))
++            out("{ let v = r32(ebp); esp = ebp.wrapping_add(4); ebp = v; }")
++            return True
++        if m == "cdq":
++            out(self.put("edx", "((eax as i32) >> 31) as u32"))
++            return True
++        if m == "cwde":
++            out(self.put("eax", "eax as i16 as i32 as u32"))
++            return True
++        if m == "xchg" and w == 32:
++            a, b = ops
++            out(f"{{ {p}let a = {self.read(i, a, w)}; let b = {self.read(i, b, w)}; {self.write(i, a, w, 'b')} {self.write(i, b, w, 'a')} }}")
++            return raw[0] == 0x87 or raw[0] > 0x90
++        if m.startswith("set") and m[3:] in CC:
++            out(f"{{ {p}let v = ({self.cond(m[3:])}) as u32; {self.write(i, ops[0], 8, 'v')} }}")
++            return True
++        if m in ("imul", "mul") and w == 32:
++            self.flags = True
++            if m == "imul" and len(ops) > 1:
++                a, b = ops[-2:]
++                text = f"{{ {p}let v = ({self.read(i, a, w)}).wrapping_mul({self.read(i, b, w)}); {self.write(i, ops[0], w, 'v')} let o = 0u32;"
++            elif m == "imul":
++                text = f"{{ {p}let v = (eax as i32 as i64).wrapping_mul(({self.read(i, ops[0], w)}) as i32 as i64); eax = v as u32; edx = (v >> 32) as u32; let o = 0u32;"
++                self.dirty.update(("eax", "edx"))
++            else:
++                text = f"{{ {p}let v = (eax as u64).wrapping_mul(({self.read(i, ops[0], w)}) as u64); eax = v as u32; edx = (v >> 32) as u32; let o = (edx != 0) as u32;"
++                self.dirty.update(("eax", "edx"))
++            self.last, self.carry = None, ("BIT", w)
++            out(text + " fk = (fk & 0xff) | 0x100 | (o << 9); ck = 0; ca = o; }")
++            return True
++        if m in ("div", "idiv") and w == 32:
++            self.dirty.update(("eax", "edx"))
++            out(f"{{ {p}let d = {self.read(i, ops[0], w)}; match divide((u64::from(edx) << 32) | u64::from(eax), d, 32, {str(m == 'idiv').lower()}) {{")
++            out("Some((q, m)) => { eax = q as u32; edx = m as u32; } None => {")
++            self.leave(i.address, f"left + {back}")
++            out("} } }")
++            return True
++        return False
++
++    def float(self, i, mem):
++        m, raw = i.mnemonic, bytes(i.bytes)
++        if i.prefix[2]:
++            return False
++        if mem:
++            pos = 1 if i.prefix[1] else 0
++            op, reg = raw[pos], raw[pos + 1] >> 3 & 7
++            body = {
++                (0xD9, 5): "cpu.x87_control = r16(p) as u16;",
++                (0xD9, 7): "w16(p, cpu.x87_control as u32);",
++                (0xD9, 0): "cpu.x87_push(f32::from_bits(r32(p)) as f64);",
++                (0xD9, 3): "w32(p, (cpu.x87_peek() as f32).to_bits()); cpu.x87_pop();",
++                (0xDB, 0): "cpu.x87_push(r32(p) as i32 as f64);",
++                (0xDD, 0): "cpu.x87_push(rf64(p));",
++                (0xDD, 3): "wf64(p, cpu.x87_peek()); cpu.x87_pop();",
++                (0xDF, 7): "let v = cpu.x87_round_int() as i64 as u64; w32(p, v as u32); w32(p.wrapping_add(4), (v >> 32) as u32); cpu.x87_pop();",
++            }.get((op, reg))
++            if body is None and op in (0xD8, 0xDC) and reg not in (2, 3):
++                body = f"cpu.x87_apply_mem_or_compare({'f32::from_bits(r32(p)) as f64' if op == 0xD8 else 'rf64(p)'}, {reg}, false);"
++            if body is None:
++                return False
++            self.out(f"{{ let p = {self.address(i, mem)}; {body} }}")
++            return True
++        if raw[0] == 0xD9 and 0xD8 <= raw[1] <= 0xDF:
++            self.out(f"{{ let v = cpu.x87_peek(); cpu.x87_set({raw[1] - 0xD8}, v); cpu.x87_pop(); }}")
++        elif raw[0] == 0xD9 and 0xC0 <= raw[1] <= 0xC7:
++            self.out(f"{{ let v = cpu.x87_get({raw[1] - 0xC0}); cpu.x87_push(v); }}")
++        elif raw[0] == 0xD8 and raw[1] >> 3 & 7 not in (2, 3):
++            self.out(f"{{ let v = cpu.x87_get({raw[1] & 7}); cpu.x87_apply_mem_or_compare(v, {raw[1] >> 3 & 7}, false); }}")
++        else:
++            return False
++        return True
++
++    def block(self, b):
++        self.last = self.carry = None
++        self.paired = False
++        n = len(b.ins)
++        if n:
++            self.out(f"if left < {n} {{")
++            self.leave(b.at)
++            self.out(f"}} left -= {n};")
++        for k, i in enumerate(b.ins):
++            end = k == n - 1 and b.next in ("jump", "call", "ret")
++            if not end:
++                mark, state = len(self.lines), (self.last, self.carry, self.paired)
++                if not self.known(i, n - k):
++                    del self.lines[mark:]
++                    self.last, self.carry, self.paired = state
++                    self.slow(i, n - k)
++                continue
++            m = i.mnemonic
++            if m == "ret":
++                self.dirty.add("esp")
++                more = i.operands[0].imm if i.operands else 0
++                self.out(f"let to = r32(esp); esp = esp.wrapping_add({4 + more}); {self.save()} cpu.eip = to; return left;")
++                return
++            if m == "call":
++                self.dirty.update(REGS)
++                self.flags = True
++                t = target(i)
++                if t is None:
++                    op = i.operands[0]
++                    p = f"let p = {self.address(i, op)}; " if op.type == X.X86_OP_MEM else ""
++                    self.out(f"let to = {{ {p}{self.read(i, op, 32)} }};")
++                self.out(f"esp = esp.wrapping_sub(4); w32(esp, {b.after:#x}); {self.save()} cpu.eip = {'to' if t is None else hex(t)};")
++                if t is None:
++                    self.out("left = call(cpu, left);")
++                elif t in self.compiled:
++                    self.out(f"if esp < cpu.floor {{ return left; }} left = f_{t:x}(cpu, left, 0);")
++                else:
++                    self.out("return left;")
++                    return
++                self.out(f"if cpu.eip != {b.after:#x} {{ return left; }} @LOAD@")
++                self.branch(b.at, b.after)
++                return
++            if m == "jmp":
++                t = target(i)
++                if t is not None:
++                    self.branch(b.at, t)
++                    return
++                op = i.operands[0]
++                p = f"let p = {self.address(i, op)}; " if op.type == X.X86_OP_MEM else ""
++                self.out(f"let to = {{ {p}{self.read(i, op, 32)} }}; match to {{")
++                for t in b.to:
++                    self.out(f"{t:#x} => {{")
++                    self.branch(b.at, t)
++                    self.out("}")
++                self.out(f"_ => {{ {self.save()} cpu.eip = to; return left; }} }}")
++                return
++            if m == "jecxz":
++                test = "ecx == 0"
++            elif m == "loop":
++                self.dirty.add("ecx")
++                self.out("ecx = ecx.wrapping_sub(1);")
++                test = "ecx != 0"
++            elif m[1:] in CC:
++                test = self.cond(m[1:])
++            else:
++                self.out(f"left += 1;")
++                self.leave(i.address)
++                return
++            self.out(f"if {test} {{")
++            self.branch(b.at, target(i))
++            self.out("} else {")
++            self.branch(b.at, b.after)
++            self.out("}")
++            return
++        if b.next == "stop":
++            self.leave(b.after)
++        else:
++            self.branch(b.at, b.after)
++
++    def text(self):
++        if self.structured:
++            self.tree("entry")
++        else:
++            self.out("let mut pc = r; 'pc: loop { match pc {")
++            for at, b in self.blocks.items():
++                self.out(f"{self.resume.get(at, 0)} => {{")
++                self.block(b)
++                self.out("}")
++            self.out("_ => return left, } }")
++        regs = [r for r in REGS if r in self.dirty]
++        save = " ".join(f"cpu.regs[{R32[r]}] = {r};" for r in regs)
++        load = " ".join(f"{r} = cpu.regs[{i}];" for i, r in enumerate(REGS)) + " [fk, fa, fb, ck, ca, cb] = cpu.lazy;"
++        if self.flags:
++            save += " cpu.lazy = [fk, fa, fb, ck, ca, cb];"
++        head = f"fn f_{self.start:x}(cpu: &mut Cpu, mut left: u32, mut r: u32) -> u32 {{\n"
++        head += "let [mut eax, mut ecx, mut edx, mut ebx, mut esp, mut ebp, mut esi, mut edi] = cpu.regs;\nlet [mut fk, mut fa, mut fb, mut ck, mut ca, mut cb] = cpu.lazy;\n"
++        return head + "\n".join(self.lines).replace("@SAVE@", save).replace("@LOAD@", load) + "\n}\n"
++
++
++def fuzz_cases(p, functions):
++    """One tiny function for each distinct instruction, for comparison with Cpu::step."""
++    seen, out, table = set(), [], []
++    for f in functions:
++        for b in f.blocks.values():
++            for i in b.ins:
++                if i.mnemonic in ("call", "ret", "jmp", "loop", "jecxz") or bytes(i.bytes) in seen or i.prefix[1] or i.prefix[0]:
++                    continue
++                mem = next((o for o in i.operands if o.type == X.X86_OP_MEM), None)
++                raw = bytes(i.bytes)
++                op = raw[1] if raw[0] == 0x66 else raw[0]
++                # Same shape: same opcode bytes, operands and small constants.
++                key = (i.mnemonic, i.op_str if not mem else (op, i.op_str.split("[")[0], mem.mem.base, mem.mem.index, mem.mem.scale, i.op_str.split("]")[1], raw[1:2])) if not is_jcc(i) else i.mnemonic
++                if key in seen:
++                    continue
++                seen.add(key)
++                code = raw
++                if is_jcc(i):
++                    code = raw[:1] + b"\x10" if raw[0] != 0x0F else bytes([raw[1] - 0x10, 0x10])
++                at = 0x00010000
++                j = next(p.md.disasm(code, at, 1))
++                block = Block(at)
++                block.ins, block.after = [j], at + j.size
++                block.next = "jump" if is_jcc(i) else "stop"
++                block.to = [target(j)] if is_jcc(i) else []
++                block.out = []
++                g = Function.__new__(Function)
++                g.p, g.start, g.blocks, g.compiled, g.numbers = p, at, {at: block}, set(), {}
++                g.lines, g.dirty, g.flags, g.structured, g.resume = [], set(), False, False, {}
++                name = f"t_{len(table)}"
++                out.append(g.text().replace(f"fn f_{at:x}", f"fn {name}", 1))
++                b_, x_, s_, d_ = (-1, -1, 0, 0) if not mem else (
++                    R32.get(j.reg_name(mem.mem.base) if mem.mem.base else "", -1), R32.get(j.reg_name(mem.mem.index) if mem.mem.index else "", -1), mem.mem.scale, mem.mem.disp & 0xFFFFFFFF)
++                table.append(f"(&{list(code)}, {name}, {b_}, {x_}, {s_}, {d_}),")
++    return "\n".join(out) + "\npub(super) static CASES: &[(&[u8], Run, i32, i32, u32, u32)] = &[\n" + "\n".join(table) + "\n];\n"
++
++
++def main():
++    a = argparse.ArgumentParser(description=__doc__)
++    a.add_argument("exe")
++    a.add_argument("--profile", action="append", required=True)
++    a.add_argument("--out", required=True)
++    a.add_argument("--cover", type=float, default=0.999, help="share of profiled instructions to cover")
++    a.add_argument("--fuzz", action="store_true", help="add one test function per instruction shape")
++    args = a.parse_args()
++    p = Program(args.exe)
++    hits, edges, called = collections.Counter(), collections.defaultdict(set), set()
++    for path in args.profile:
++        for line in open(path):
++            f = line.split()
++            if f[0] in ("WEMU-PROFILE", "hle", "callback"):
++                continue
++            src, dst, n = int(f[0], 16), int(f[1], 16), int(f[2])
++            hits[src] += n
++            i = p.ins(src)
++            if i is None:
++                continue
++            if i.mnemonic == "call":
++                called.add(dst)
++            elif i.mnemonic == "jmp" and target(i) is None:
++                edges[src].add(dst)
++    starts = sorted(s for s in called if p.inside(s))
++    heat = collections.Counter()
++    for at, n in hits.items():
++        k = bisect.bisect_right(starts, at) - 1
++        if k >= 0:
++            heat[starts[k]] += n
++    total, done, chosen = sum(hits.values()), 0, []
++    for start, n in heat.most_common():
++        if done >= total * args.cover:
++            break
++        chosen.append(start)
++        done += n
++    functions = set(starts)
++    compiled = set(chosen)
++    numbers = {s: i for i, s in enumerate(chosen)}
++    made = [Function(p, s, discover(p, s, functions, edges), compiled, numbers) for s in chosen]
++    entries = {}
++    for f in made:
++        entries.setdefault(f.start, (numbers[f.start], 0))
++    for f in made:
++        for at, r in f.resume.items():
++            entries.setdefault(at, (numbers[f.start], r))
++    count = sum(len(b.ins) for f in made for b in f.blocks.values())
++    covered = sum(hits[i.address] for f in made for b in f.blocks.values() for i in b.ins)
++    with open(args.out, "w") as out:
++        out.write(f"pub(super) const CODE: (u32, u32, u64) = ({p.start:#x}, {p.size & ~3:#x}, {p.hash():#x});\n")
++        for f in made:
++            out.write(f.text())
++        out.write("pub(super) static FUNCTIONS: &[Run] = &[" + ", ".join(f"f_{s:x}" for s in chosen) + "];\n")
++        out.write("pub(super) static ENTRIES: &[(u32, u16, u16)] = &[" + ", ".join(f"({at:#x}, {n}, {r})" for at, (n, r) in sorted(entries.items())) + "];\n")
++        out.write(fuzz_cases(p, made) if args.fuzz else "pub(super) static CASES: &[(&[u8], Run, i32, i32, u32, u32)] = &[];\n")
++    print(f"{len(made)} functions, {count} instructions, {len(entries)} entries, {sum(not f.structured for f in made)} irreducible, "
++          f"{done / total:.3%} of the profile by function, at most {covered / total:.3%} by instruction")
++
++
++if __name__ == "__main__":
++    sys.setrecursionlimit(1 << 20)
++    threading.stack_size(250 << 20)
++    t = threading.Thread(target=main)
++    t.start()
++    t.join()

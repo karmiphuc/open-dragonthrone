@@ -1,0 +1,48 @@
+# Third-party checkouts and scratch copies
+/vendor/
+/work/
+
+# Game files, converted assets and the translated program must never be committed
+/assets/
+/dist/
+/generated/
+*.exe
+*.dll
+*.wasm
+*.lib
+*.map
+*.scn
+*.int
+*.tsk
+*.dmo
+*.tbl
+*.mdl
+*.fnt
+*.tib
+*.txd
+*.txs
+*.avi
+*.mp3
+*.mp4
+*.pcx
+*.zip
+*.dtpack
+
+# Pictures decoded from the game
+/docs/*.png
+
+# Build output and local settings
+target/
+node_modules/
+__pycache__/
+.claude/settings.local.json
+
+# Cloudflare simulator state
+.wrangler/
+
+# Keys, passwords and research snapshots
+.env*
+.dev.vars*
+pack-key.txt
+*.snap
+*.trace

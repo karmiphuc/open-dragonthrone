@@ -1,0 +1,1720 @@
+From b91fbcb201c37b7163ebd94ecefb04e2715b31dc Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:30:12 +0800
+Subject: [PATCH 01/13] Run Dragon Throne: registry, Mfx.dll, DirectDraw4,
+ small heap, right mouse button
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .cargo/config.toml       |  10 +-
+ src/cpu.rs               |   2 +-
+ src/hle.rs               |   1 +
+ src/hle_base.rs          | 166 ++++++++++++++--
+ src/hle_directdraw.rs    |  80 +++++++-
+ src/hle_mfx.rs           | 399 +++++++++++++++++++++++++++++++++++++++
+ src/hle_registry.rs      | 187 +++++++++++++++---
+ src/hle_shell_commdlg.rs |  38 +++-
+ src/hle_user_window.rs   |   8 +-
+ src/hle_winapi.rs        |   1 +
+ src/lib.rs               |   2 +
+ src/memory.rs            |   3 +-
+ src/small_heap.rs        |  77 ++++++++
+ src/wasm_exports.rs      |  70 +++++++
+ tools/wemu-node.mjs      |  92 ++++++++-
+ 15 files changed, 1072 insertions(+), 64 deletions(-)
+ create mode 100644 src/hle_mfx.rs
+ create mode 100644 src/small_heap.rs
+
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index bdc24b6..daab675 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -1,12 +1,12 @@
+ [target.wasm32-unknown-unknown]
+ rustflags = [
+     # wasm-ld does not use an ELF-style linker script. Reserve the identity
+-    # guest window by placing Rust static data after 0x00010000..0x10010000.
++    # guest window by placing Rust static data after 0x00010000..0x1a100000.
+     # Do not pass --stack-first; the Rust stack must stay after static data.
+-    # Fixed wasm memory: guest window plus 1 GiB Rust heap, no growth headroom.
+-    "-C", "link-arg=--global-base=268500992",
+-    "-C", "link-arg=--initial-memory=1342242816",
+-    "-C", "link-arg=--max-memory=1342242816",
++    # Fixed wasm memory: guest window plus 640 MiB Rust heap, no growth headroom.
++    "-C", "link-arg=--global-base=437256192",
++    "-C", "link-arg=--initial-memory=1108344832",
++    "-C", "link-arg=--max-memory=1108344832",
+     "-C", "link-arg=--export-memory",
+     "-C", "link-arg=--Map=target/wasm32-unknown-unknown/wemu.map",
+ ]
+diff --git a/src/cpu.rs b/src/cpu.rs
+index eeee9ac..7e2a7a8 100644
+--- a/src/cpu.rs
++++ b/src/cpu.rs
+@@ -2141,7 +2141,7 @@ impl Cpu {
+         self.x87_status
+     }
+ 
+-    fn x87_push(&mut self, value: f64) {
++    pub(crate) fn x87_push(&mut self, value: f64) {
+         if self.x87.len() == 8 {
+             self.x87.remove(0);
+         }
+diff --git a/src/hle.rs b/src/hle.rs
+index 540afbd..be0aac9 100644
+--- a/src/hle.rs
++++ b/src/hle.rs
+@@ -29,6 +29,7 @@ include!("hle_directsound.rs");
+ include!("hle_winmm_mci.rs");
+ include!("hle_winmm_audio.rs");
+ include!("hle_registry.rs");
++include!("hle_mfx.rs");
+ include!("hle_shell_commdlg.rs");
+ include!("hle_winspool.rs");
+ include!("hle_winsock.rs");
+diff --git a/src/hle_base.rs b/src/hle_base.rs
+index 0add937..9858742 100644
+--- a/src/hle_base.rs
++++ b/src/hle_base.rs
+@@ -13,6 +13,7 @@ use crate::guest_path::GuestPath;
+ use crate::kernel::{KernelObject, ObjectKind, ObjectRef, ObjectWeak};
+ use crate::memory::{align_down, align_up, Memory, PagePerm, WriteContext, PAGE_SIZE};
+ use crate::pe::PeImage;
++use crate::small_heap::{SmallHeap, CHUNK_SIZE, SMALL_MAX};
+ use crate::{write_registers, Emulator, Error, Result, StopReason};
+ 
+ const MICROSECONDS_PER_MILLISECOND: u64 = 1_000;
+@@ -24,6 +25,9 @@ const MODULE_BASE: u32 = 0x0010_0000;
+ // Keep guest-visible mapped arenas inside the 256 MiB identity window. HLE
+ // thunks and Win32 handles can stay high because they are never memory-mapped.
+ const MODULE_SIZE: u32 = 0x03f0_0000;
++// Large resource DLLs overflow the low module region into this one.
++const MODULE_HIGH_BASE: u32 = 0x1010_0000;
++const MODULE_HIGH_SIZE: u32 = 0x0a00_0000;
+ const HEAP_BASE: u32 = 0x0400_0000;
+ const HOOK_HANDLE_BASE: u32 = 0x4100_0000;
+ // Bitmap-heavy Win32 games can keep many GDI/DirectDraw-backed pixel buffers
+@@ -53,6 +57,7 @@ pub const HLE_TRACE_FS: u32 = 1 << 0;
+ pub const HLE_TRACE_ALLOC: u32 = 1 << 1;
+ pub const HLE_TRACE_DDRAW: u32 = 1 << 2;
+ pub const HLE_TRACE_GDI: u32 = 1 << 3;
++pub const HLE_TRACE_CALLS: u32 = 1 << 4;
+ 
+ static HLE_TRACE_FLAGS: AtomicU32 = AtomicU32::new(0);
+ static HLE_TRACE_INIT: Once = Once::new();
+@@ -351,7 +356,9 @@ pub struct Hle {
+     loader: LoaderState,
+     next_module: u32,
+     module_arena: GuestArena,
++    module_high_arena: GuestArena,
+     heap_arena: GuestArena,
++    small_heap: SmallHeap,
+     private_arena: GuestArena,
+     private_on_guest_heap: bool,
+     next_gdi_handle: u32,
+@@ -444,11 +451,16 @@ pub struct Hle {
+     ddraw_object_owners: HashMap<u32, u32>,
+     ddraw_clipper_hwnds: HashMap<u32, u32>,
+     ddraw_vtable: u32,
++    ddraw2_vtable: u32,
+     ddraw_surface_vtable: u32,
+     ddraw_palette_vtable: u32,
+     ddraw_clipper_vtable: u32,
+     ddraw_enum_continue_thunk: u32,
+     ddraw_enum_modes: Option<DDrawEnumModesState>,
++    // MK_LBUTTON | MK_RBUTTON currently held, reported with WM_MOUSEMOVE.
++    held_buttons: u32,
++    // Mode set through SetDisplayMode; GetSystemMetrics reports it as the screen size.
++    display_mode: Option<(u32, u32)>,
+     ddraw_width: u32,
+     ddraw_height: u32,
+     ddraw_bpp: u32,
+@@ -471,6 +483,9 @@ pub struct Hle {
+     crt_thread_data: u32,
+     module_file_name: String,
+     winsock_inet_ntoa_buffer: u32,
++    registry: Registry,
++    mfx: MfxState,
++    com_unknown: u32,
+ }
+ 
+ struct DDrawEnumModesState {
+@@ -1237,7 +1252,9 @@ impl Hle {
+             loader: LoaderState::default(),
+             next_module: 0x6000_0000,
+             module_arena: GuestArena::new("module", MODULE_BASE, MODULE_SIZE),
++            module_high_arena: GuestArena::new("module-high", MODULE_HIGH_BASE, MODULE_HIGH_SIZE),
+             heap_arena: GuestArena::new("hle-heap", HEAP_BASE, HEAP_SIZE).retain_freed_pages(),
++            small_heap: SmallHeap::default(),
+             private_arena: GuestArena::new("hle-private", HLE_PRIVATE_BASE, HLE_PRIVATE_SIZE),
+             private_on_guest_heap: std::env::var_os("WEMU_HLE_PRIVATE_ON_GUEST_HEAP").is_some(),
+             next_gdi_handle: GDI_HANDLE_BASE,
+@@ -1330,11 +1347,14 @@ impl Hle {
+             ddraw_object_owners: HashMap::new(),
+             ddraw_clipper_hwnds: HashMap::new(),
+             ddraw_vtable: 0,
++            ddraw2_vtable: 0,
+             ddraw_surface_vtable: 0,
+             ddraw_palette_vtable: 0,
+             ddraw_clipper_vtable: 0,
+             ddraw_enum_continue_thunk: 0,
+             ddraw_enum_modes: None,
++            display_mode: None,
++            held_buttons: 0,
+             ddraw_width: 640,
+             ddraw_height: 480,
+             ddraw_bpp: 16,
+@@ -1357,6 +1377,9 @@ impl Hle {
+             crt_thread_data: 0,
+             module_file_name: "C:\\wemu.exe".to_string(),
+             winsock_inet_ntoa_buffer: 0,
++            registry: Registry::default(),
++            mfx: MfxState::default(),
++            com_unknown: 0,
+         };
+         hle.async_return_thunk = hle.register_symbol("wemu", "__async_return", hle_async_return);
+         hle.thread_return_thunk = hle.register_symbol("wemu", "__thread_return", hle_thread_return);
+@@ -1840,7 +1863,7 @@ impl Hle {
+             thread: 0,
+             hwnd: target.hwnd,
+             msg: WM_MOUSEMOVE,
+-            wparam: 0,
++            wparam: self.held_buttons,
+             lparam: mouse_lparam(target.client_x, target.client_y),
+         };
+         if let Some(last) = self.input_messages.last_mut() {
+@@ -1866,7 +1889,7 @@ impl Hle {
+             thread: 0,
+             hwnd: target.hwnd,
+             msg: WM_MOUSEMOVE,
+-            wparam: 0,
++            wparam: self.held_buttons,
+             lparam: mouse_lparam(target.client_x, target.client_y),
+         };
+         if let Some(last) = self.input_messages.last_mut() {
+@@ -1883,9 +1906,21 @@ impl Hle {
+         self.note_queued_message("input-move-client", new_message);
+     }
+ 
++    // VK_LBUTTON/VK_RBUTTON share their values with MK_LBUTTON/MK_RBUTTON.
++    fn hold_button(&mut self, button: u32, down: bool) {
++        if down {
++            self.held_buttons |= button;
++            self.note_key_down(button);
++        } else {
++            self.held_buttons &= !button;
++            self.note_key_up(button);
++        }
++    }
++
+     pub fn post_mouse_button_down(&mut self, x: u32, y: u32) {
+         const WM_LBUTTONDOWN: u32 = 0x0201;
+         const MK_LBUTTON: u32 = 0x0001;
++        self.hold_button(0x0001, true);
+         self.cursor_x = x;
+         self.cursor_y = y;
+         if self.active_popup_menu.is_some() {
+@@ -1908,6 +1943,7 @@ impl Hle {
+         const WM_LBUTTONDOWN: u32 = 0x0201;
+         const MK_LBUTTON: u32 = 0x0001;
+         let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
++        self.hold_button(0x0001, true);
+         self.cursor_x = screen_x;
+         self.cursor_y = screen_y;
+         if self.active_popup_menu.is_some() {
+@@ -1960,6 +1996,7 @@ impl Hle {
+ 
+     pub fn post_mouse_button_up(&mut self, x: u32, y: u32) {
+         const WM_LBUTTONUP: u32 = 0x0202;
++        self.hold_button(0x0001, false);
+         self.cursor_x = x;
+         self.cursor_y = y;
+         if let Some(command) = self.take_popup_menu_command(x as i32, y as i32) {
+@@ -1986,6 +2023,7 @@ impl Hle {
+     pub fn post_mouse_button_up_client(&mut self, hwnd: u32, x: u32, y: u32) {
+         const WM_LBUTTONUP: u32 = 0x0202;
+         let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
++        self.hold_button(0x0001, false);
+         self.cursor_x = screen_x;
+         self.cursor_y = screen_y;
+         if let Some(command) = self.take_popup_menu_command(screen_x as i32, screen_y as i32) {
+@@ -2011,6 +2049,7 @@ impl Hle {
+     pub fn post_mouse_right_button_down(&mut self, x: u32, y: u32) {
+         const WM_RBUTTONDOWN: u32 = 0x0204;
+         const MK_RBUTTON: u32 = 0x0002;
++        self.hold_button(0x0002, true);
+         self.cursor_x = x;
+         self.cursor_y = y;
+         if self.active_popup_menu.is_some() {
+@@ -2032,6 +2071,7 @@ impl Hle {
+         const WM_RBUTTONDOWN: u32 = 0x0204;
+         const MK_RBUTTON: u32 = 0x0002;
+         let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
++        self.hold_button(0x0002, true);
+         self.cursor_x = screen_x;
+         self.cursor_y = screen_y;
+         if self.active_popup_menu.is_some() {
+@@ -2050,6 +2090,7 @@ impl Hle {
+ 
+     pub fn post_mouse_right_button_up(&mut self, x: u32, y: u32) {
+         const WM_RBUTTONUP: u32 = 0x0205;
++        self.hold_button(0x0002, false);
+         self.cursor_x = x;
+         self.cursor_y = y;
+         if self.active_popup_menu.is_some() {
+@@ -2070,6 +2111,7 @@ impl Hle {
+     pub fn post_mouse_right_button_up_client(&mut self, hwnd: u32, x: u32, y: u32) {
+         const WM_RBUTTONUP: u32 = 0x0205;
+         let (target, screen_x, screen_y) = self.mouse_target_for_client(hwnd, x, y);
++        self.hold_button(0x0002, false);
+         self.cursor_x = screen_x;
+         self.cursor_y = screen_y;
+         if self.active_popup_menu.is_some() {
+@@ -2983,6 +3025,9 @@ impl Hle {
+                 regs: write_registers(&emu.cpu),
+             }));
+         }
++        if hle_trace_enabled(HLE_TRACE_CALLS) {
++            trace_hle_call(emu, &entry);
++        }
+         let result = (entry.callback)(emu, &entry);
+         emu.write_current_teb_error()?;
+         if watch_writes {
+@@ -3070,9 +3115,26 @@ impl Hle {
+     }
+ 
+     pub fn alloc(&mut self, mem: &mut Memory, size: u32, perm: PagePerm) -> Result<u32> {
++        if size <= SMALL_MAX && perm == PagePerm::READ | PagePerm::WRITE {
++            return self.alloc_small(mem, size.max(1), perm);
++        }
+         self.alloc_from(mem, size, perm, false, HLE_ALLOC_GUARD_SIZE)
+     }
+ 
++    fn alloc_small(&mut self, mem: &mut Memory, size: u32, perm: PagePerm) -> Result<u32> {
++        let addr = match self.small_heap.take(size) {
++            Some(addr) => addr,
++            None => {
++                let base = self.alloc_from(mem, CHUNK_SIZE, perm, false, HLE_ALLOC_GUARD_SIZE)?;
++                self.small_heap.add_chunk(base, size);
++                self.small_heap.take(size).expect("a new chunk has free blocks")
++            }
++        };
++        // A fresh arena page reads as zero; keep that promise for reused blocks.
++        mem.memset(addr, 0, size)?;
++        Ok(addr)
++    }
++
+     pub fn alloc_compact(&mut self, mem: &mut Memory, size: u32, perm: PagePerm) -> Result<u32> {
+         let size = size.max(1);
+         let allocation =
+@@ -3152,14 +3214,15 @@ impl Hle {
+     }
+ 
+     pub fn alloc_module_image(&mut self, mem: &mut Memory, image_size: u32) -> Result<u32> {
+-        let allocation = self.module_arena.alloc_with_options(
+-            mem,
+-            image_size.max(1),
+-            PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC,
+-            ArenaAllocOptions::new()
+-                .alignment(ALLOCATION_GRANULARITY)
+-                .protect(0x40),
+-        )?;
++        let size = image_size.max(1);
++        let perm = PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC;
++        let options = ArenaAllocOptions::new()
++            .alignment(ALLOCATION_GRANULARITY)
++            .protect(0x40);
++        let allocation = match self.module_arena.alloc_with_options(mem, size, perm, options) {
++            Ok(allocation) => allocation,
++            Err(_) => self.module_high_arena.alloc_with_options(mem, size, perm, options)?,
++        };
+         Ok(allocation.base)
+     }
+ 
+@@ -3384,6 +3447,9 @@ impl Hle {
+         if addr == 0 {
+             return Ok(false);
+         }
++        if self.small_heap.release(addr) {
++            return Ok(true);
++        }
+         if self.heap_arena.try_free(mem, addr)?.is_some() {
+             return Ok(true);
+         }
+@@ -3391,10 +3457,12 @@ impl Hle {
+     }
+ 
+     fn alloc_size(&self, addr: u32) -> Option<u32> {
+-        self.heap_arena
+-            .allocation_by_base(addr)
+-            .or_else(|| self.private_arena.allocation_by_base(addr))
+-            .map(|allocation| allocation.size)
++        self.small_heap.size(addr).or_else(|| {
++            self.heap_arena
++                .allocation_by_base(addr)
++                .or_else(|| self.private_arena.allocation_by_base(addr))
++                .map(|allocation| allocation.size)
++        })
+     }
+ 
+     pub fn virtual_alloc(
+@@ -3781,9 +3849,9 @@ impl Hle {
+         if self.ddraw_vtable != 0 {
+             return Ok(());
+         }
+-        self.ddraw_vtable = self.alloc_private(mem, 23 * 4, PagePerm::READ | PagePerm::WRITE)?;
++        self.ddraw_vtable = self.alloc_private(mem, 28 * 4, PagePerm::READ | PagePerm::WRITE)?;
+         let ddraw_methods = [
+-            ("DDraw_QueryInterface", hle_ok_this as HleCallback),
++            ("DDraw_QueryInterface", hle_ddraw_query_interface as HleCallback),
+             ("DDraw_AddRef", hle_ret_one as HleCallback),
+             ("DDraw_Release", hle_ret_one as HleCallback),
+             ("DDraw_Compact", hle_ret_ok_4 as HleCallback),
+@@ -3836,14 +3904,35 @@ impl Hle {
+                 hle_ddraw_set_display_mode as HleCallback,
+             ),
+             ("DDraw_WaitForVerticalBlank", hle_ret_ok_12 as HleCallback),
++            // IDirectDraw2 and later.
++            (
++                "DDraw_GetAvailableVidMem",
++                hle_ddraw_get_available_vid_mem as HleCallback,
++            ),
++            // IDirectDraw4 and later.
++            ("DDraw_GetSurfaceFromDC", hle_ret_notimpl_12 as HleCallback),
++            ("DDraw_RestoreAllSurfaces", hle_ret_ok_4 as HleCallback),
++            ("DDraw_TestCooperativeLevel", hle_ret_ok_4 as HleCallback),
++            ("DDraw_GetDeviceIdentifier", hle_ret_notimpl_12 as HleCallback),
+         ];
+         for (i, (name, cb)) in ddraw_methods.iter().enumerate() {
+             let addr = self.register_symbol("ddraw.com", name, *cb);
+             mem.write_u32(self.ddraw_vtable + (i as u32 * 4), addr)?;
+         }
++        self.ddraw2_vtable = self.alloc_private(mem, 28 * 4, PagePerm::READ | PagePerm::WRITE)?;
++        for index in 0..ddraw_methods.len() as u32 {
++            let addr = mem.read_u32(self.ddraw_vtable + index * 4)?;
++            mem.write_u32(self.ddraw2_vtable + index * 4, addr)?;
++        }
++        let set_display_mode = self.register_symbol(
++            "ddraw.com",
++            "DDraw2_SetDisplayMode",
++            hle_ddraw2_set_display_mode,
++        );
++        mem.write_u32(self.ddraw2_vtable + 21 * 4, set_display_mode)?;
+ 
+         self.ddraw_surface_vtable =
+-            self.alloc_private(mem, 36 * 4, PagePerm::READ | PagePerm::WRITE)?;
++            self.alloc_private(mem, 45 * 4, PagePerm::READ | PagePerm::WRITE)?;
+         let surface_methods = [
+             ("DDS_QueryInterface", hle_ok_this as HleCallback),
+             ("DDS_AddRef", hle_ret_one as HleCallback),
+@@ -3893,6 +3982,16 @@ impl Hle {
+             ("DDS_UpdateOverlay", hle_ret_ok_24 as HleCallback),
+             ("DDS_UpdateOverlayDisplay", hle_ret_ok_8 as HleCallback),
+             ("DDS_UpdateOverlayZOrder", hle_ret_ok_12 as HleCallback),
++            // IDirectDrawSurface2 to IDirectDrawSurface4.
++            ("DDS_GetDDInterface", hle_ret_notimpl_8 as HleCallback),
++            ("DDS_PageLock", hle_ret_ok_8 as HleCallback),
++            ("DDS_PageUnlock", hle_ret_ok_8 as HleCallback),
++            ("DDS_SetSurfaceDesc", hle_ret_notimpl_12 as HleCallback),
++            ("DDS_SetPrivateData", hle_ret_ok_20 as HleCallback),
++            ("DDS_GetPrivateData", hle_ret_notimpl_16 as HleCallback),
++            ("DDS_FreePrivateData", hle_ret_ok_8 as HleCallback),
++            ("DDS_GetUniquenessValue", hle_write_zero_ret_ok as HleCallback),
++            ("DDS_ChangeUniquenessValue", hle_ret_ok_4 as HleCallback),
+         ];
+         for (i, (name, cb)) in surface_methods.iter().enumerate() {
+             let addr = self.register_symbol("ddraw.com", name, *cb);
+@@ -4128,12 +4227,14 @@ fn is_hle_runtime_dll(dll: &str) -> bool {
+         "advapi32.dll"
+             | "comctl32.dll"
+             | "comdlg32.dll"
++            | "d3d8.dll"
+             | "ddraw.dll"
+             | "dinput.dll"
+             | "dsound.dll"
+             | "gdi32.dll"
+             | "imm32.dll"
+             | "kernel32.dll"
++            | "mfx.dll"
+             | "msacm32.dll"
+             | "msvcrt.dll"
+             | "ntdll.dll"
+@@ -4174,6 +4275,9 @@ fn import_callback_for(dll: &str, name: &str) -> Option<HleCallback> {
+             return Some(callback);
+         }
+     }
++    if dll_name == "mfx.dll" {
++        return mfx_callback_for(name);
++    }
+     if matches!(dll_name.as_str(), "comctl32" | "comctl32.dll") {
+         if let Some(callback) = comctl32_import_callback_for(name) {
+             return Some(callback);
+@@ -5015,6 +5119,7 @@ fn callback_for_known(name: &str) -> Option<HleCallback> {
+         "mixerGetLineInfoA" | "mixerGetLineControlsA" | "mixerGetControlDetailsA"
+         | "mixerSetControlDetails" => hle_mixer_no_driver_12,
+         "DirectDrawCreate" => hle_direct_draw_create,
++        "DirectDrawCreateEx" => hle_direct_draw_create_ex,
+         "DirectInputCreateA" | "DirectInputCreateW" => hle_direct_input_create,
+         "DirectSoundCreate" => hle_direct_sound_create,
+         "mciSendStringA" => hle_mci_send_string_a,
+@@ -5079,6 +5184,27 @@ fn callback_for(name: &str) -> HleCallback {
+ // Win32 ERROR_NOACCESS: a guest buffer pointer failed page validation.
+ const ERROR_NOACCESS: u32 = 998;
+ 
++// Log one API call with its return address and first arguments; pointers to
++// printable ANSI text are shown decoded.
++#[cold]
++fn trace_hle_call(emu: &Emulator, entry: &HleEntry) {
++    use std::fmt::Write;
++    let esp = emu.cpu.reg(Reg::Esp);
++    let mut line = format!("call {:08x} {}!{}", emu.memory.read_u32(esp).unwrap_or(0), entry.dll, entry.name);
++    for index in 0..5 {
++        let value = emu.memory.read_u32(esp.wrapping_add(4 + index * 4)).unwrap_or(0);
++        let _ = write!(line, " {value:x}");
++        if value > 0x10000 && emu.memory.check_range(value, 4, "trace").is_ok() {
++            if let Ok(text) = emu.memory.cstr_lossy(value, 200) {
++                if text.len() > 2 && text.bytes().all(|byte| (32..127).contains(&byte)) {
++                    let _ = write!(line, "{text:?}");
++                }
++            }
++        }
++    }
++    log_create_file(line);
++}
++
+ fn arg(emu: &Emulator, index: u32) -> u32 {
+     emu.memory
+         .read_u32(emu.cpu.reg(Reg::Esp).wrapping_add(4 + index * 4))
+@@ -5324,6 +5450,12 @@ fn hle_ret_notimpl_12(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     hle_ret_notimpl(emu, 12)
+ }
+ 
++// HLE helper ret_notimpl_16(arg0, arg1, arg2)
++// Return unsupported and clean three stdcall arguments.
++fn hle_ret_notimpl_16(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    hle_ret_notimpl(emu, 12)
++}
++
+ // HLE helper ret_one(...)
+ // Return one for simple Win32/COM success stubs.
+ fn hle_ret_one(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+diff --git a/src/hle_directdraw.rs b/src/hle_directdraw.rs
+index 766d028..fa4307f 100644
+--- a/src/hle_directdraw.rs
++++ b/src/hle_directdraw.rs
+@@ -11,6 +11,70 @@ fn hle_direct_draw_create(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     HleResult::Retn(12)
+ }
+ 
++// HRESULT DirectDrawCreateEx(GUID *guid, void **out, REFIID iid, IUnknown *outer)
++// Create the same DirectDraw object; every interface version shares one vtable.
++fn hle_direct_draw_create_ex(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    emu.hle.ensure_ddraw_tables(&mut emu.memory).hle();
++    let out = arg(emu, 1);
++    let obj = create_ddraw_object(emu).hle();
++    emu.memory.write_u32(obj, emu.hle.ddraw2_vtable).hle();
++    if out != 0 {
++        emu.memory.write_u32(out, obj).hle();
++    }
++    ret(emu, 0);
++    HleResult::Retn(16)
++}
++
++// HRESULT IDirectDraw::QueryInterface(this, REFIID iid, void **out)
++// Return an object with the method table of the requested version. SetDisplayMode
++// gained two arguments in IDirectDraw2, so versions cannot share one table.
++fn hle_ddraw_query_interface(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
++    // First DWORDs of IID_IDirectDraw2, IID_IDirectDraw4 and IID_IDirectDraw7.
++    const VERSION_2_OR_LATER: [u32; 3] = [0xb3a6_f3e0, 0x9c59_509a, 0x15e6_5ec0];
++    const IID_IDIRECTDRAW: u32 = 0x6c14_db80;
++    let (this, iid, out) = (arg(emu, 0), arg(emu, 1), arg(emu, 2));
++    let vtable = match emu.memory.read_u32(iid).hle() {
++        id if VERSION_2_OR_LATER.contains(&id) => emu.hle.ddraw2_vtable,
++        IID_IDIRECTDRAW => emu.hle.ddraw_vtable,
++        _ => return hle_ok_this(emu, entry),
++    };
++    let object = if emu.memory.read_u32(this).hle() == vtable {
++        this
++    } else {
++        let object = create_ddraw_object(emu).hle();
++        emu.memory.write_u32(object, vtable).hle();
++        if let Some(owner) = emu.hle.ddraw_object_owners.get(&this).copied() {
++            emu.hle.ddraw_object_owners.insert(object, owner);
++        }
++        object
++    };
++    if out != 0 {
++        emu.memory.write_u32(out, object).hle();
++    }
++    ret(emu, 0);
++    HleResult::Retn(12)
++}
++
++// HRESULT IDirectDraw2::SetDisplayMode(this, DWORD w, DWORD h, DWORD bpp, DWORD refresh, DWORD flags)
++// Same behavior as version 1; the refresh rate and flags are ignored.
++fn hle_ddraw2_set_display_mode(emu: &mut Emulator, entry: &HleEntry) -> HleResult {
++    hle_ddraw_set_display_mode(emu, entry);
++    HleResult::Retn(24)
++}
++
++// HRESULT IDirectDraw4::GetAvailableVidMem(this, DDSCAPS2 *caps, DWORD *total, DWORD *free)
++// Report a 64 MiB card; surfaces live in ordinary guest memory.
++fn hle_ddraw_get_available_vid_mem(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    for index in [2, 3] {
++        let out = arg(emu, index);
++        if out != 0 {
++            emu.memory.write_u32(out, 64 << 20).hle();
++        }
++    }
++    ret(emu, 0);
++    HleResult::Retn(16)
++}
++
+ // HRESULT IDirectDraw::SetCooperativeLevel(this, HWND hwnd, DWORD flags)
+ // Mark the associated top-level window as DirectDraw-owned.
+ fn hle_ddraw_set_cooperative_level(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+@@ -168,6 +232,7 @@ fn hle_ddraw_set_display_mode(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let height = arg(emu, 2).max(1);
+     let bpp = arg(emu, 3).max(8);
+     set_ddraw_display_mode(emu, this, width, height, bpp).hle();
++    emu.hle.display_mode = Some((width, height));
+     ret(emu, 0);
+     HleResult::Retn(16)
+ }
+@@ -177,6 +242,7 @@ fn hle_ddraw_set_display_mode(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ fn hle_ddraw_restore_display_mode(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let this = arg(emu, 0);
+     set_ddraw_display_mode(emu, this, 640, 480, 16).hle();
++    emu.hle.display_mode = None;
+     ret(emu, 0);
+     HleResult::Retn(4)
+ }
+@@ -1056,10 +1122,13 @@ fn fill_surface_desc(emu: &mut Emulator, surf: u32, desc: u32) -> Result<()> {
+     let pitch = emu.memory.read_u32(surf + 20)?;
+     let caps = emu.memory.read_u32(surf + 24)?;
+     let buffer = emu.memory.read_u32(surf + 36)?;
+-    for i in 0..108u32 {
++    // The caller's dwSize selects DDSURFACEDESC or the longer DDSURFACEDESC2;
++    // every field used here has the same offset in both.
++    let size = if emu.memory.read_u32(desc)? == 124 { 124 } else { 108 };
++    for i in 0..size {
+         emu.memory.write_u8(desc + i, 0)?;
+     }
+-    emu.memory.write_u32(desc, 108)?;
++    emu.memory.write_u32(desc, size)?;
+     emu.memory
+         .write_u32(desc + 4, DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH | DDSD_LPSURFACE | DDSD_PIXELFORMAT)?;
+     emu.memory.write_u32(desc + 8, height)?;
+@@ -1105,10 +1174,13 @@ fn fill_display_mode_desc(
+     height: u32,
+     bpp: u32,
+ ) -> Result<()> {
+-    for i in 0..108u32 {
++    // The caller's dwSize selects DDSURFACEDESC or the longer DDSURFACEDESC2;
++    // every field used here has the same offset in both.
++    let size = if emu.memory.read_u32(desc)? == 124 { 124 } else { 108 };
++    for i in 0..size {
+         emu.memory.write_u8(desc + i, 0)?;
+     }
+-    emu.memory.write_u32(desc, 108)?;
++    emu.memory.write_u32(desc, size)?;
+     emu.memory
+         .write_u32(desc + 4, DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH | DDSD_PIXELFORMAT)?;
+     emu.memory.write_u32(desc + 8, height)?;
+diff --git a/src/hle_mfx.rs b/src/hle_mfx.rs
+new file mode 100644
+index 0000000..e49d172
+--- /dev/null
++++ b/src/hle_mfx.rs
+@@ -0,0 +1,399 @@
++// Object Software "Mfx.dll" media library, reimplemented as a unit.
++//
++// The original wraps DirectSound, DirectShow and MCI. Its exports are cdecl C++
++// functions over one global object, so the state lives in `MfxState` and actual
++// playback is delegated to the host: every command is appended to `events` as a
++// tab-separated line, and the host reports completion through `mfx_host_event`.
++
++const MFX_VIDEO_MESSAGE: u32 = 0x0464;
++
++#[derive(Default)]
++struct MfxState {
++    built: bool,
++    host_audio: bool,
++    host_video: bool,
++    hwnd: u32,
++    // Current/maximum volume for WAV, CD and MP3. Values above maximum clamp on the host.
++    volume: [u32; 3],
++    max_volume: [u32; 3],
++    mp3_playing: bool,
++    mci_enabled: bool,
++    video_playing: bool,
++    video_done: bool,
++    video_rect: [u32; 4],
++    video_seconds: f64,
++    events: String,
++}
++
++impl MfxState {
++    fn emit(&mut self, line: std::fmt::Arguments<'_>) {
++        // Without a host nobody drains the queue, so do not let it grow.
++        if self.host_audio || self.host_video {
++            use std::fmt::Write;
++            let _ = writeln!(self.events, "{line}");
++        }
++    }
++}
++
++impl Hle {
++    pub fn mfx_set_host(&mut self, audio: bool, video: bool) {
++        self.mfx.host_audio = audio;
++        self.mfx.host_video = video;
++    }
++
++    pub fn mfx_take_events(&mut self) -> String {
++        std::mem::take(&mut self.mfx.events)
++    }
++
++    /// Host playback report: 0 = MP3 ended, 1 = video ended, 2 = video position.
++    pub fn mfx_host_event(&mut self, kind: u32, seconds: f64) {
++        match kind {
++            0 => self.mfx.mp3_playing = false,
++            1 if self.mfx.video_playing && !self.mfx.video_done => {
++                // DirectShow notifies the owner window; the game then calls
++                // Mfx_VIDEO_GetPlaybackEvent and stops playback itself.
++                self.mfx.video_done = true;
++                let message = Message {
++                    thread: 0,
++                    hwnd: self.mfx.hwnd,
++                    msg: MFX_VIDEO_MESSAGE,
++                    wparam: 0,
++                    lparam: 0,
++                };
++                self.app_messages.push(message);
++                self.note_queued_message("mfx", message);
++            }
++            2 => self.mfx.video_seconds = seconds,
++            _ => {}
++        }
++    }
++}
++
++fn mfx_callback_for(name: &str) -> Option<HleCallback> {
++    Some(match name {
++        "?Mfx_Build@@YAHPAU__TG_MFX_INIT@@@Z" => hle_mfx_build,
++        "?Mfx_Release@@YAXXZ" => hle_mfx_release,
++        "?Mfx_WAV_Play@@YAHHHW4ENUM_MFX_PLAYMODE@@H@Z" => hle_mfx_wav_play,
++        "?Mfx_WAV_Stop@@YAXH@Z" => hle_mfx_wav_stop,
++        "?Mfx_WAV_GetValume@@YAHXZ" => hle_mfx_wav_get_volume,
++        "?Mfx_WAV_GetMaxValume@@YAHXZ" => hle_mfx_wav_get_max_volume,
++        "?Mfx_WAV_SetValume@@YAXH@Z" => hle_mfx_wav_set_volume,
++        "?Mfx_WAV_SetMaxValume@@YAXH@Z" => hle_mfx_wav_set_max_volume,
++        "?Mfx_CD_IsBeingUsed@@YAHXZ" => hle_mfx_cd_is_being_used,
++        "?Mfx_CD_SetValume@@YAXH@Z" => hle_mfx_cd_set_volume,
++        "?Mfx_CD_SetMaxValume@@YAXH@Z" => hle_mfx_cd_set_max_volume,
++        "?Mfx_CD_Stop@@YAXXZ" => hle_mfx_cd_stop,
++        "?Mfx_DisableMCI@@YAXXZ" => hle_mfx_disable_mci,
++        "?Mfx_IsEnableMCI@@YAHXZ" => hle_mfx_is_enable_mci,
++        "?Mfx_MP3_Play@@YAHPADKKH@Z" => hle_mfx_mp3_play,
++        "?Mfx_MP3_Stop@@YAXXZ" => hle_mfx_mp3_stop,
++        "?Mfx_MP3_IsPlaying@@YAHXZ" => hle_mfx_mp3_is_playing,
++        "?Mfx_MP3_SetValume@@YAXH@Z" => hle_mfx_mp3_set_volume,
++        "?Mfx_MP3_SetMaxValume@@YAXH@Z" => hle_mfx_mp3_set_max_volume,
++        "?Mfx_AVI_Play@@YAHPADPAUtagRECT@@@Z" => hle_mfx_avi_play,
++        "?Mfx_VIDEO_Play@@YAHHPADPAX1UtagRECT@@@Z" => hle_mfx_video_play,
++        "?Mfx_VIDEO_Stop@@YAXXZ" => hle_mfx_video_stop,
++        "?Mfx_VIDEO_IsPlaying@@YAHXZ" => hle_mfx_video_is_playing,
++        "?Mfx_VIDEO_GetPlaybackEvent@@YAHHJJ@Z" => hle_mfx_video_get_playback_event,
++        "?Mfx_VIDEO_GetColorKey@@YAHXZ" => hle_mfx_video_get_color_key,
++        "?Mfx_VIDEO_GetVideoRect@@YAHPAX@Z" => hle_mfx_video_get_video_rect,
++        "?Mfx_VIDEO_GetCurrentTime@@YANXZ" => hle_mfx_video_get_current_time,
++        _ => return None,
++    })
++}
++
++// int Mfx_Build(MFX_INIT *init)
++// Remember the owner window; init[0] is the HWND and init[1] the sound library path.
++fn hle_mfx_build(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let init = arg(emu, 0);
++    let hwnd = if init == 0 { 0 } else { emu.memory.read_u32(init).hle() };
++    if hwnd == 0 {
++        ret(emu, 0);
++        return HleResult::Retn(0);
++    }
++    if !emu.hle.mfx.built {
++        let path = emu.memory.read_u32(init + 4).hle();
++        let path = if path == 0 { String::new() } else { emu.memory.cstr_lossy(path, 260).hle() };
++        let mfx = &mut emu.hle.mfx;
++        mfx.built = true;
++        mfx.hwnd = hwnd;
++        mfx.emit(format_args!("lib\t{path}"));
++    }
++    ret(emu, 1);
++    HleResult::Retn(0)
++}
++
++// void Mfx_Release(void)
++// Stop every stream and drop the media state.
++fn hle_mfx_release(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let mfx = &mut emu.hle.mfx;
++    mfx.built = false;
++    mfx.mp3_playing = false;
++    mfx.video_playing = false;
++    mfx.emit(format_args!("release"));
++    HleResult::Retn(0)
++}
++
++// int Mfx_WAV_Play(int sound, int restart, ENUM_MFX_PLAYMODE mode, int volume)
++// Queue a sound; mode 0 loops, and a positive volume selects the current setting.
++fn hle_mfx_wav_play(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let (sound, restart, mode, volume) = (arg(emu, 0), arg(emu, 1), arg(emu, 2), arg(emu, 3) as i32);
++    let mfx = &mut emu.hle.mfx;
++    if mfx.built {
++        let hundredth_db = if volume > 0 {
++            (mfx.volume[0] as i32 - mfx.max_volume[0] as i32 - 1) * 200
++        } else {
++            volume
++        };
++        let looped = u32::from(mode == 0);
++        mfx.emit(format_args!("wav\t{sound}\t{restart}\t{looped}\t{hundredth_db}"));
++    }
++    let built = u32::from(mfx.built);
++    ret(emu, built);
++    HleResult::Retn(0)
++}
++
++// void Mfx_WAV_Stop(int sound)
++// Stop one sound, or the most recent one for -1.
++fn hle_mfx_wav_stop(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let sound = arg(emu, 0) as i32;
++    emu.hle.mfx.emit(format_args!("wavstop\t{sound}"));
++    HleResult::Retn(0)
++}
++
++fn mfx_get_volume(emu: &mut Emulator, channel: usize) -> HleResult {
++    let mfx = &emu.hle.mfx;
++    let value = if mfx.built { mfx.volume[channel] } else { 0 };
++    ret(emu, value);
++    HleResult::Retn(0)
++}
++
++fn mfx_set_volume(emu: &mut Emulator, channel: usize, maximum: bool) -> HleResult {
++    let value = arg(emu, 0);
++    let mfx = &mut emu.hle.mfx;
++    if mfx.built {
++        if maximum {
++            mfx.max_volume[channel] = value;
++        } else {
++            mfx.volume[channel] = value;
++        }
++        let (volume, max) = (mfx.volume[channel], mfx.max_volume[channel]);
++        mfx.emit(format_args!("volume\t{channel}\t{volume}\t{max}"));
++    }
++    HleResult::Retn(0)
++}
++
++// int Mfx_WAV_GetValume(void)
++// Return the current sound-effect volume.
++fn hle_mfx_wav_get_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    mfx_get_volume(emu, 0)
++}
++
++// int Mfx_WAV_GetMaxValume(void)
++// Return the sound-effect volume range, 1 before initialization.
++fn hle_mfx_wav_get_max_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let mfx = &emu.hle.mfx;
++    let value = if mfx.built { mfx.max_volume[0] } else { 1 };
++    ret(emu, value);
++    HleResult::Retn(0)
++}
++
++// void Mfx_WAV_SetValume(int volume)
++// Set the sound-effect volume.
++fn hle_mfx_wav_set_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    mfx_set_volume(emu, 0, false)
++}
++
++// void Mfx_WAV_SetMaxValume(int volume)
++// Set the sound-effect volume range.
++fn hle_mfx_wav_set_max_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    mfx_set_volume(emu, 0, true)
++}
++
++// int Mfx_CD_IsBeingUsed(void)
++// No CD audio device exists.
++fn hle_mfx_cd_is_being_used(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    ret(emu, 0);
++    HleResult::Retn(0)
++}
++
++// void Mfx_CD_SetValume(int volume)
++// Set the CD volume.
++fn hle_mfx_cd_set_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    mfx_set_volume(emu, 1, false)
++}
++
++// void Mfx_CD_SetMaxValume(int volume)
++// Set the CD volume range.
++fn hle_mfx_cd_set_max_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    mfx_set_volume(emu, 1, true)
++}
++
++// void Mfx_CD_Stop(void)
++// Stop CD audio, which never plays here.
++fn hle_mfx_cd_stop(_: &mut Emulator, _: &HleEntry) -> HleResult {
++    HleResult::Retn(0)
++}
++
++// void Mfx_DisableMCI(void)
++// Close the MCI CD device.
++fn hle_mfx_disable_mci(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    emu.hle.mfx.mci_enabled = false;
++    HleResult::Retn(0)
++}
++
++// int Mfx_IsEnableMCI(void)
++// Report whether the MCI CD device is open.
++fn hle_mfx_is_enable_mci(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let enabled = u32::from(emu.hle.mfx.mci_enabled);
++    ret(emu, enabled);
++    HleResult::Retn(0)
++}
++
++// int Mfx_MP3_Play(char *path, DWORD start, DWORD end, int volume)
++// Start one music or voice file, replacing the current one. Missing files fail.
++fn hle_mfx_mp3_play(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let path = arg(emu, 0);
++    let volume = arg(emu, 3) as i32;
++    let path = if path == 0 { String::new() } else { emu.memory.cstr_lossy(path, 260).hle() };
++    if !emu.hle.mfx.built || !mfx_file_exists(emu, &path) {
++        ret(emu, 0);
++        return HleResult::Retn(0);
++    }
++    let mfx = &mut emu.hle.mfx;
++    // Volume zero counts as played, as in the original.
++    if mfx.volume[2] != 0 {
++        let steps = (mfx.max_volume[2] as i32 - mfx.volume[2] as i32) * 2 + 1;
++        mfx.mp3_playing = mfx.host_audio;
++        mfx.emit(format_args!("mp3\t{path}\t{}", steps * volume * 15));
++    }
++    ret(emu, 1);
++    HleResult::Retn(0)
++}
++
++fn mfx_file_exists(emu: &Emulator, path: &str) -> bool {
++    if path.is_empty() {
++        return false;
++    }
++    let key = emu.hle.guest_path_key(path);
++    emu.hle.vfs.files.contains_key(&key) || emu.hle.vfs.async_entries.contains_key(&key)
++}
++
++// void Mfx_MP3_Stop(void)
++// Stop the current music or voice file.
++fn hle_mfx_mp3_stop(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let mfx = &mut emu.hle.mfx;
++    mfx.mp3_playing = false;
++    mfx.emit(format_args!("mp3stop"));
++    HleResult::Retn(0)
++}
++
++// int Mfx_MP3_IsPlaying(void)
++// Report whether the host is still playing the MP3.
++fn hle_mfx_mp3_is_playing(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let playing = u32::from(emu.hle.mfx.mp3_playing);
++    ret(emu, playing);
++    HleResult::Retn(0)
++}
++
++// void Mfx_MP3_SetValume(int volume)
++// Set the music volume; zero also stops the current file.
++fn hle_mfx_mp3_set_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    if arg(emu, 0) == 0 {
++        emu.hle.mfx.mp3_playing = false;
++        emu.hle.mfx.emit(format_args!("mp3stop"));
++    }
++    mfx_set_volume(emu, 2, false)
++}
++
++// void Mfx_MP3_SetMaxValume(int volume)
++// Set the music volume range.
++fn hle_mfx_mp3_set_max_volume(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    mfx_set_volume(emu, 2, true)
++}
++
++// int Mfx_AVI_Play(char *path, RECT *rect)
++// Synchronous MCI playback fallback; no MCI video device exists.
++fn hle_mfx_avi_play(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    ret(emu, 0);
++    HleResult::Retn(0)
++}
++
++// int Mfx_VIDEO_Play(HWND owner, char *path, IDirectDraw4 *dd, IDirectDrawSurface4 *surface, RECT rect)
++// Start a video on the host. RECT is passed by value.
++fn hle_mfx_video_play(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let hwnd = arg(emu, 0);
++    let path = arg(emu, 1);
++    let path = if path == 0 { String::new() } else { emu.memory.cstr_lossy(path, 260).hle() };
++    let rect = [arg(emu, 4), arg(emu, 5), arg(emu, 6), arg(emu, 7)];
++    let ok = emu.hle.mfx.host_video && mfx_file_exists(emu, &path);
++    if ok {
++        let mfx = &mut emu.hle.mfx;
++        mfx.hwnd = hwnd;
++        mfx.video_playing = true;
++        mfx.video_done = false;
++        mfx.video_seconds = 0.0;
++        mfx.video_rect = rect;
++        let [left, top, right, bottom] = rect;
++        mfx.emit(format_args!("video\t{path}\t{left}\t{top}\t{right}\t{bottom}"));
++    }
++    ret(emu, u32::from(ok));
++    HleResult::Retn(0)
++}
++
++// void Mfx_VIDEO_Stop(void)
++// Stop the current video.
++fn hle_mfx_video_stop(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let mfx = &mut emu.hle.mfx;
++    if mfx.video_playing {
++        mfx.video_playing = false;
++        mfx.emit(format_args!("videostop"));
++    }
++    HleResult::Retn(0)
++}
++
++// int Mfx_VIDEO_IsPlaying(void)
++// Report whether a video graph exists; it does until Mfx_VIDEO_Stop.
++fn hle_mfx_video_is_playing(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let playing = u32::from(emu.hle.mfx.video_playing);
++    ret(emu, playing);
++    HleResult::Retn(0)
++}
++
++// int Mfx_VIDEO_GetPlaybackEvent(HWND owner, LONG event, LONG param)
++// Return nonzero once playback has completed.
++fn hle_mfx_video_get_playback_event(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let mfx = &emu.hle.mfx;
++    let done = u32::from(!mfx.video_playing || mfx.video_done);
++    ret(emu, done);
++    HleResult::Retn(0)
++}
++
++// int Mfx_VIDEO_GetColorKey(void)
++// The host overlay does not need a color key.
++fn hle_mfx_video_get_color_key(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    ret(emu, 0);
++    HleResult::Retn(0)
++}
++
++// int Mfx_VIDEO_GetVideoRect(RECT *out)
++// Copy the current video rectangle.
++fn hle_mfx_video_get_video_rect(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let out = arg(emu, 0);
++    let ok = out != 0 && emu.hle.mfx.video_playing;
++    if ok {
++        for (index, value) in emu.hle.mfx.video_rect.into_iter().enumerate() {
++            emu.memory.write_u32(out + index as u32 * 4, value).hle();
++        }
++    }
++    ret(emu, u32::from(ok));
++    HleResult::Retn(0)
++}
++
++// double Mfx_VIDEO_GetCurrentTime(void)
++// Return the playback position in seconds on the x87 stack.
++fn hle_mfx_video_get_current_time(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let seconds = emu.hle.mfx.video_seconds;
++    emu.cpu.x87_push(seconds);
++    HleResult::Retn(0)
++}
+diff --git a/src/hle_registry.rs b/src/hle_registry.rs
+index 6411285..4a57d5c 100644
+--- a/src/hle_registry.rs
++++ b/src/hle_registry.rs
+@@ -1,3 +1,113 @@
++// Volatile registry shared by the ANSI entry points. Hosts may seed values with
++// `registry_set`, playing the role of an installer. Paths and value names are
++// case-insensitive and stored lowercase.
++#[derive(Default)]
++struct Registry {
++    keys: std::collections::BTreeMap<String, std::collections::BTreeMap<String, (u32, Vec<u8>)>>,
++    handles: Vec<String>,
++}
++
++const REGISTRY_HANDLE_BASE: u32 = 0x5100_0000;
++
++fn registry_root(key: u32) -> Option<&'static str> {
++    match key {
++        0x8000_0000 => Some("hkcr"),
++        0x8000_0001 => Some("hkcu"),
++        0x8000_0002 => Some("hklm"),
++        0x8000_0003 => Some("hku"),
++        _ => None,
++    }
++}
++
++impl Registry {
++    fn path(&self, key: u32, subkey: &str) -> Option<String> {
++        let base = match registry_root(key) {
++            Some(root) => root.to_string(),
++            None => self
++                .handles
++                .get(key.checked_sub(REGISTRY_HANDLE_BASE)? as usize)?
++                .clone(),
++        };
++        let sub = subkey.trim_matches('\\').to_ascii_lowercase();
++        Some(if sub.is_empty() { base } else { format!("{base}\\{sub}") })
++    }
++
++    fn exists(&self, path: &str) -> bool {
++        let prefix = format!("{path}\\");
++        !path.contains('\\')
++            || self.keys.contains_key(path)
++            || self.keys.keys().any(|key| key.starts_with(&prefix))
++    }
++
++    fn handle(&mut self, path: String) -> u32 {
++        let index = match self.handles.iter().position(|known| *known == path) {
++            Some(index) => index,
++            None => {
++                self.handles.push(path);
++                self.handles.len() - 1
++            }
++        };
++        REGISTRY_HANDLE_BASE + index as u32
++    }
++}
++
++impl Hle {
++    /// Seed one value. `path` starts with hkcr, hkcu, hklm or hku.
++    pub fn registry_set(&mut self, path: &str, name: &str, kind: u32, data: Vec<u8>) {
++        self.registry
++            .keys
++            .entry(path.trim_matches('\\').to_ascii_lowercase())
++            .or_default()
++            .insert(name.to_ascii_lowercase(), (kind, data));
++    }
++}
++
++fn registry_string(emu: &Emulator, ptr: u32) -> String {
++    if ptr == 0 {
++        String::new()
++    } else {
++        emu.memory.cstr_lossy(ptr, 1024).hle()
++    }
++}
++
++// Shared RegCreateKey*A behavior: create the key and return a handle to it.
++fn registry_create_a(emu: &mut Emulator, out: u32, disposition: u32) {
++    let subkey = registry_string(emu, arg(emu, 1));
++    let Some(path) = emu.hle.registry.path(arg(emu, 0), &subkey) else {
++        ret(emu, 6); // ERROR_INVALID_HANDLE
++        return;
++    };
++    let existed = emu.hle.registry.exists(&path);
++    emu.hle.registry.keys.entry(path.clone()).or_default();
++    let handle = emu.hle.registry.handle(path);
++    if out != 0 {
++        emu.memory.write_u32(out, handle).hle();
++    }
++    if disposition != 0 {
++        emu.memory.write_u32(disposition, if existed { 2 } else { 1 }).hle();
++    }
++    ret(emu, 0);
++}
++
++// Shared RegOpenKey*A behavior: missing keys report ERROR_FILE_NOT_FOUND.
++fn registry_open_a(emu: &mut Emulator, out: u32) {
++    let subkey = registry_string(emu, arg(emu, 1));
++    let path = emu
++        .hle
++        .registry
++        .path(arg(emu, 0), &subkey)
++        .filter(|path| emu.hle.registry.exists(path));
++    trace_fs!("RegOpenKeyA {subkey:?} found={}", path.is_some());
++    let (handle, status) = match path {
++        Some(path) => (emu.hle.registry.handle(path), 0),
++        None => (0, 2),
++    };
++    if out != 0 {
++        emu.memory.write_u32(out, handle).hle();
++    }
++    ret(emu, status);
++}
++
+ // LSTATUS RegCloseKey(HKEY key)
+ // Accept closing fake registry keys.
+ fn hle_reg_close_key(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+@@ -8,7 +118,8 @@ fn hle_reg_close_key(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ // LSTATUS RegCreateKeyA(HKEY root, LPCSTR subkey, HKEY *out)
+ // Create a fake registry key for legacy application settings writes.
+ fn hle_reg_create_key_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    reg_create_key_impl(emu, arg(emu, 2));
++    let out = arg(emu, 2);
++    registry_create_a(emu, out, 0);
+     HleResult::Retn(12)
+ }
+ 
+@@ -29,15 +140,8 @@ fn reg_create_key_impl(emu: &mut Emulator, out: u32) {
+ // LSTATUS RegCreateKeyExA(HKEY root, LPCSTR subkey, DWORD reserved, LPSTR class, DWORD opts, REGSAM sam, void *sec, HKEY *out, DWORD *disp)
+ // Create a fake registry key for legacy application settings writes.
+ fn hle_reg_create_key_ex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    let out = arg(emu, 7);
+-    let disp = arg(emu, 8);
+-    if out != 0 {
+-        emu.memory.write_u32(out, 0x5100_0000).hle();
+-    }
+-    if disp != 0 {
+-        emu.memory.write_u32(disp, 1).hle();
+-    }
+-    ret(emu, 0);
++    let (out, disposition) = (arg(emu, 7), arg(emu, 8));
++    registry_create_a(emu, out, disposition);
+     HleResult::Retn(36)
+ }
+ 
+@@ -53,13 +157,10 @@ fn hle_reg_open_key_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ }
+ 
+ // LSTATUS RegOpenKeyA(HKEY root, LPCSTR subkey, HKEY *out)
+-// Report missing user settings so applications keep their built-in defaults.
++// Open a key of the volatile registry.
+ fn hle_reg_open_key_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let out = arg(emu, 2);
+-    if out != 0 {
+-        emu.memory.write_u32(out, 0).hle();
+-    }
+-    ret(emu, 2);
++    registry_open_a(emu, out);
+     HleResult::Retn(12)
+ }
+ 
+@@ -75,13 +176,10 @@ fn hle_reg_open_key_ex_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ }
+ 
+ // LSTATUS RegOpenKeyExA(HKEY root, LPCSTR subkey, DWORD opts, REGSAM sam, HKEY *out)
+-// Report missing user settings so applications keep their built-in defaults.
++// Open a key of the volatile registry.
+ fn hle_reg_open_key_ex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let out = arg(emu, 4);
+-    if out != 0 {
+-        emu.memory.write_u32(out, 0).hle();
+-    }
+-    ret(emu, 2);
++    registry_open_a(emu, out);
+     HleResult::Retn(20)
+ }
+ 
+@@ -108,9 +206,42 @@ fn hle_reg_query_value_ex_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ }
+ 
+ // LSTATUS RegQueryValueExA(HKEY key, LPCSTR name, DWORD *reserved, DWORD *type, BYTE *data, DWORD *cb)
+-// Report missing values so defaults remain active.
++// Read a value from the volatile registry.
+ fn hle_reg_query_value_ex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    ret(emu, 2);
++    let name = registry_string(emu, arg(emu, 1));
++    let (kind_out, data_out, size_out) = (arg(emu, 3), arg(emu, 4), arg(emu, 5));
++    let value = emu
++        .hle
++        .registry
++        .path(arg(emu, 0), "")
++        .and_then(|path| emu.hle.registry.keys.get(&path))
++        .and_then(|values| values.get(&name.to_ascii_lowercase()))
++        .cloned();
++    trace_fs!("RegQueryValueExA {name:?} found={}", value.is_some());
++    let Some((kind, data)) = value else {
++        ret(emu, 2);
++        return HleResult::Retn(24);
++    };
++    if kind_out != 0 {
++        emu.memory.write_u32(kind_out, kind).hle();
++    }
++    let mut status = 0;
++    if size_out != 0 {
++        let capacity = emu.memory.read_u32(size_out).hle() as usize;
++        if data_out != 0 {
++            if capacity < data.len() {
++                status = 234; // ERROR_MORE_DATA
++            } else {
++                for (index, byte) in data.iter().enumerate() {
++                    emu.memory.write_u8(data_out + index as u32, *byte).hle();
++                }
++            }
++        }
++        emu.memory.write_u32(size_out, data.len() as u32).hle();
++    } else if data_out != 0 {
++        status = 87; // ERROR_INVALID_PARAMETER
++    }
++    ret(emu, status);
+     HleResult::Retn(24)
+ }
+ 
+@@ -146,8 +277,18 @@ fn hle_reg_set_value_ex_w(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ }
+ 
+ // LSTATUS RegSetValueExA(HKEY key, LPCSTR name, DWORD reserved, DWORD type, const BYTE *data, DWORD cb)
+-// Accept registry writes without persistent storage.
++// Store a value in the volatile registry.
+ fn hle_reg_set_value_ex_a(emu: &mut Emulator, _: &HleEntry) -> HleResult {
++    let name = registry_string(emu, arg(emu, 1));
++    let (kind, data, size) = (arg(emu, 3), arg(emu, 4), arg(emu, 5));
++    let Some(path) = emu.hle.registry.path(arg(emu, 0), "") else {
++        ret(emu, 6); // ERROR_INVALID_HANDLE
++        return HleResult::Retn(24);
++    };
++    let bytes = (0..size)
++        .map(|index| emu.memory.read_u8(data + index).hle())
++        .collect();
++    emu.hle.registry_set(&path, &name, kind, bytes);
+     ret(emu, 0);
+     HleResult::Retn(24)
+ }
+diff --git a/src/hle_shell_commdlg.rs b/src/hle_shell_commdlg.rs
+index 385702b..a564983 100644
+--- a/src/hle_shell_commdlg.rs
++++ b/src/hle_shell_commdlg.rs
+@@ -108,10 +108,42 @@ fn hle_ole_uninitialize(_emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ // HRESULT CoCreateInstance(REFCLSID clsid, IUnknown *outer, DWORD context, REFIID iid, void **out)
+ // Report unavailable COM classes while clearing the output pointer.
+ fn hle_co_create_instance(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+-    let out = arg(emu, 4);
++    const CLSID_DIRECT_MUSIC: [u32; 4] = [0x636b_9f10, 0x11d1_0c7d, 0x2000_b295, 0x2174_dcaf];
++    let (clsid, out) = (arg(emu, 0), arg(emu, 4));
++    let known = (0..4).all(|index| {
++        emu.memory.read_u32(clsid + index * 4).ok() == Some(CLSID_DIRECT_MUSIC[index as usize])
++    });
++    // DirectX 6.1+ registers DirectMusic, so version probes create one and
++    // release it. Only IUnknown is provided; playback is not modeled.
++    let object = if known {
++        emu.hle.ensure_com_unknown(&mut emu.memory).hle()
++    } else {
++        0
++    };
+     if out != 0 {
+-        emu.memory.write_u32(out, 0).hle();
++        emu.memory.write_u32(out, object).hle();
+     }
+-    ret(emu, 0x8004_0154);
++    ret(emu, if known { 0 } else { 0x8004_0154 });
+     HleResult::Retn(20)
+ }
++
++impl Hle {
++    // One shared IUnknown-only object for probes that never call further methods.
++    fn ensure_com_unknown(&mut self, mem: &mut Memory) -> Result<u32> {
++        if self.com_unknown == 0 {
++            let object = self.alloc_private(mem, 20, PagePerm::READ | PagePerm::WRITE)?;
++            mem.write_u32(object, object + 8)?;
++            let methods = [
++                ("COM_QueryInterface", hle_ok_this as HleCallback),
++                ("COM_AddRef", hle_ret_one as HleCallback),
++                ("COM_Release", hle_ret_one as HleCallback),
++            ];
++            for (index, (name, callback)) in methods.into_iter().enumerate() {
++                let thunk = self.register_symbol("ole32.com", name, callback);
++                mem.write_u32(object + 8 + index as u32 * 4, thunk)?;
++            }
++            self.com_unknown = object;
++        }
++        Ok(self.com_unknown)
++    }
++}
+diff --git a/src/hle_user_window.rs b/src/hle_user_window.rs
+index 70df7dd..fdbc66f 100644
+--- a/src/hle_user_window.rs
++++ b/src/hle_user_window.rs
+@@ -648,8 +648,8 @@ fn hle_map_window_points(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+ fn hle_get_system_metrics(emu: &mut Emulator, _: &HleEntry) -> HleResult {
+     let index = arg(emu, 0);
+     let value = match index {
+-        0 => emu.backend.width(),              // SM_CXSCREEN
+-        1 => emu.backend.height(),             // SM_CYSCREEN
++        0 => emu.hle.display_mode.map_or_else(|| emu.backend.width(), |mode| mode.0), // SM_CXSCREEN
++        1 => emu.hle.display_mode.map_or_else(|| emu.backend.height(), |mode| mode.1), // SM_CYSCREEN
+         4 => DIALOG_TITLE_HEIGHT as u32,       // SM_CYCAPTION
+         5 | 7 | 32 => DIALOG_BORDER as u32,    // SM_CXBORDER/CXDLGFRAME/CXFRAME
+         6 | 8 | 33 => DIALOG_BORDER as u32,    // SM_CYBORDER/CYDLGFRAME/CYFRAME
+@@ -983,8 +983,10 @@ fn poll_message(
+     if out != 0 {
+         write_msg(emu, out, queued.message);
+     }
+-    emu.hle.note_generated_paint_delivered(queued.message);
+     if remove {
++        // A PM_NOREMOVE peek must leave WM_PAINT available to the GetMessage
++        // that usually follows, otherwise that call would block forever.
++        emu.hle.note_generated_paint_delivered(queued.message);
+         emu.hle.remove_queued_message(queued, source);
+     }
+     Some(queued.message)
+diff --git a/src/hle_winapi.rs b/src/hle_winapi.rs
+index 18796cd..4376314 100644
+--- a/src/hle_winapi.rs
++++ b/src/hle_winapi.rs
+@@ -1,4 +1,5 @@
+ #[cfg(target_arch = "wasm32")]
++#[link(wasm_import_module = "env")]
+ unsafe extern "C" {
+     fn wemu_console_log(ptr: *const u8, len: usize);
+     fn wemu_canvas_text(
+diff --git a/src/lib.rs b/src/lib.rs
+index eb888fe..aa7b47d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -31,6 +31,7 @@ pub mod png;
+ #[cfg(all(target_os = "linux", feature = "aot-profile"))]
+ mod profile;
+ mod runtime;
++mod small_heap;
+ pub mod text_encoding;
+ 
+ pub use runtime::GuestThread as HleTask;
+@@ -76,6 +77,7 @@ pub const DEFAULT_RUN_TIMEOUT_MS: u32 = 500;
+ const DEFAULT_SCHEDULER_TICK_MS: u64 = 17;
+ 
+ #[cfg(target_arch = "wasm32")]
++#[link(wasm_import_module = "env")]
+ unsafe extern "C" {
+     fn wemu_now_ms() -> f64;
+ }
+diff --git a/src/memory.rs b/src/memory.rs
+index af7787d..4dedf3b 100644
+--- a/src/memory.rs
++++ b/src/memory.rs
+@@ -9,7 +9,8 @@ use crate::{Error, Result};
+ 
+ pub const PAGE_SIZE: u32 = 4096;
+ pub const GUEST_RAM_BASE: u32 = 0x0001_0000;
+-pub const GUEST_RAM_SIZE: u32 = 0x1000_0000;
++// Low 256 MiB for ordinary programs plus the high module region in `hle_base`.
++pub const GUEST_RAM_SIZE: u32 = 0x1a0f_0000;
+ pub const GUEST_RAM_END: u32 = GUEST_RAM_BASE + GUEST_RAM_SIZE;
+ const PAGE_MASK: u32 = !(PAGE_SIZE - 1);
+ const PAGE_SHIFT: usize = 12;
+diff --git a/src/small_heap.rs b/src/small_heap.rs
+new file mode 100644
+index 0000000..775f2e9
+--- /dev/null
++++ b/src/small_heap.rs
+@@ -0,0 +1,77 @@
++//! Size-class pool for small guest heap blocks.
++//!
++//! The arena maps whole pages plus a guard page, so a 96-byte HeapAlloc would
++//! cost 8 KiB of guest address space. Programs that allocate small objects by
++//! the ten-thousand run out. Blocks here are 16-byte aligned like Win32's.
++
++#[cfg(target_os = "none")]
++use crate::handheld::prelude::*;
++use std::collections::HashMap;
++
++pub const SMALL_MAX: u32 = 1024;
++pub const CHUNK_SIZE: u32 = 0x1_0000;
++const ALIGN: u32 = 16;
++
++#[derive(Default)]
++pub struct SmallHeap {
++    /// Free block addresses, indexed by size class.
++    free: Vec<Vec<u32>>,
++    /// Requested size of every live block.
++    live: HashMap<u32, u32>,
++}
++
++impl SmallHeap {
++    fn class(size: u32) -> usize {
++        ((size.max(1) - 1) / ALIGN) as usize
++    }
++
++    /// Take a free block, or None when the class needs a new chunk.
++    pub fn take(&mut self, size: u32) -> Option<u32> {
++        let addr = self.free.get_mut(Self::class(size))?.pop()?;
++        self.live.insert(addr, size);
++        Some(addr)
++    }
++
++    /// Split a new chunk into blocks for this size's class.
++    pub fn add_chunk(&mut self, base: u32, size: u32) {
++        let class = Self::class(size);
++        if self.free.len() <= class {
++            self.free.resize_with(class + 1, Vec::new);
++        }
++        let step = (class as u32 + 1) * ALIGN;
++        // Push in reverse so blocks are handed out in ascending order.
++        self.free[class].extend((0..CHUNK_SIZE / step).rev().map(|index| base + index * step));
++    }
++
++    pub fn release(&mut self, addr: u32) -> bool {
++        let Some(size) = self.live.remove(&addr) else {
++            return false;
++        };
++        self.free[Self::class(size)].push(addr);
++        true
++    }
++
++    pub fn size(&self, addr: u32) -> Option<u32> {
++        self.live.get(&addr).copied()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn blocks_do_not_overlap_and_are_reused() {
++        let mut heap = SmallHeap::default();
++        assert_eq!(heap.take(96), None);
++        heap.add_chunk(0x10000, 96);
++        let first = heap.take(96).unwrap();
++        let second = heap.take(90).unwrap();
++        assert_eq!((first, second), (0x10000, 0x10060));
++        assert_eq!(heap.size(second), Some(90));
++        assert_eq!(heap.take(97), None, "another class needs its own chunk");
++        assert!(heap.release(first));
++        assert!(!heap.release(first), "a double free is ignored");
++        assert_eq!(heap.take(81), Some(first));
++    }
++}
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index b91dfcf..4e55171 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -18,6 +18,7 @@ const RUN_WAIT_INDEFINITE_MS: u32 = u32::MAX;
+ mod panic_report {
+     use std::cell::RefCell;
+ 
++    #[link(wasm_import_module = "env")]
+     unsafe extern "C" {
+         fn wemu_console_log(ptr: *const u8, len: usize);
+     }
+@@ -165,6 +166,61 @@ pub extern "C" fn wemu_set_hle_trace_flags(flags: u32) {
+     wemu::hle::set_hle_trace_flags(flags);
+ }
+ 
++/// Seed a REG_SZ (kind 1) or raw registry value before the program starts.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_registry_set(
++    handle: u32,
++    path_ptr: u32,
++    path_len: u32,
++    name_ptr: u32,
++    name_len: u32,
++    kind: u32,
++    data_ptr: u32,
++    data_len: u32,
++) -> i32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return -1;
++    };
++    let result = (|| -> Result<i32> {
++        let path = read_string(path_ptr, path_len)?;
++        let name = read_string(name_ptr, name_len)?;
++        let data = unsafe { read_bytes(data_ptr, data_len)? };
++        wasm.emu.hle.registry_set(&path, &name, kind, data.to_vec());
++        Ok(0)
++    })();
++    finish_i32(wasm, result)
++}
++
++/// Declare which media streams the host can play.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_media_set_host(handle: u32, audio: u32, video: u32) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.hle.mfx_set_host(audio != 0, video != 0);
++    }
++}
++
++/// Move queued media commands into the shared blob and return its length.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_media_take(handle: u32) -> u32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return 0;
++    };
++    let events = wasm.emu.hle.mfx_take_events().into_bytes();
++    let len = events.len() as u32;
++    if len != 0 {
++        wasm.last_blob = events;
++    }
++    len
++}
++
++/// Report host playback progress: 0 MP3 ended, 1 video ended, 2 video position.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_media_event(handle: u32, kind: u32, seconds: f64) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.hle.mfx_host_event(kind, seconds);
++    }
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn wemu_load_exe(
+     handle: u32,
+@@ -523,6 +579,20 @@ pub unsafe extern "C" fn wemu_mouse_up(handle: u32, x: u32, y: u32) {
+     }
+ }
+ 
++#[no_mangle]
++pub unsafe extern "C" fn wemu_mouse_right_down(handle: u32, x: u32, y: u32) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.hle.post_mouse_right_button_down(x, y);
++    }
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wemu_mouse_right_up(handle: u32, x: u32, y: u32) {
++    if let Some(wasm) = instance_mut(handle) {
++        wasm.emu.hle.post_mouse_right_button_up(x, y);
++    }
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn wemu_click(handle: u32, x: u32, y: u32) {
+     if let Some(wasm) = instance_mut(handle) {
+diff --git a/tools/wemu-node.mjs b/tools/wemu-node.mjs
+index d90701a..684875c 100644
+--- a/tools/wemu-node.mjs
++++ b/tools/wemu-node.mjs
+@@ -34,6 +34,9 @@ function parseArgs(argv) {
+     guestExe: "",
+     mounts: [],
+     files: [],
++    registry: [],
++    events: [],
++    maxMs: Infinity,
+     asyncVfs: false,
+     vfsDelayFirstMs: 0,
+     maxInsns: 1_000_000,
+@@ -73,6 +76,24 @@ function parseArgs(argv) {
+       case "--file":
+         cfg.files.push(parseFile(next()));
+         break;
++      case "--reg": {
++        // --reg 'hklm\path|name=value' seeds one REG_SZ value.
++        const spec = next();
++        const bar = spec.indexOf("|");
++        const eq = spec.indexOf("=", bar);
++        if (bar < 1 || eq < 0) throw new Error(`invalid --reg ${spec}`);
++        cfg.registry.push([spec.slice(0, bar), spec.slice(bar + 1, eq), spec.slice(eq + 1)]);
++        break;
++      }
++      case "--event": {
++        // --event 'MS action args': move/down/up/rdown/rup/click X Y, keydown/keyup VK, shot FILE
++        const [at, action, ...args] = next().trim().split(/\s+/);
++        cfg.events.push({ at: parseCount(at, arg), action, args });
++        break;
++      }
++      case "--max-ms":
++        cfg.maxMs = parseCount(next(), arg);
++        break;
+       case "--async-vfs":
+         cfg.asyncVfs = true;
+         break;
+@@ -131,6 +152,9 @@ function parseTraceFlags(value) {
+       case "gdi":
+         flags |= 1 << 3;
+         break;
++      case "calls":
++        flags |= 1 << 4;
++        break;
+       default:
+         throw new Error(`unknown trace flag ${part}`);
+     }
+@@ -517,6 +541,11 @@ async function main() {
+     mounted++;
+   }
+ 
++  for (const [key, name, value] of cfg.registry) {
++    withString(key, (kp, kl) => withString(name, (np, nl) => withString(`${value}\0`, (vp, vl) => {
++      check(e.wemu_registry_set(handle, kp, kl, np, nl, 1, vp, vl), `registry ${name}`);
++    })));
++  }
+   const guestExe = inferGuestExe(cfg);
+   const exeBytes = fs.readFileSync(cfg.exe);
+   withString(guestExe, (pathPtr, pathLen) => {
+@@ -525,14 +554,54 @@ async function main() {
+     });
+   });
+ 
+-  const currentInsns = () => e.wemu_insns_lo(handle) + e.wemu_insns_hi(handle) * 0x1_0000_0000;
++  // Registers and plausible return addresses at a trap or fatal error.
++  const dumpGuest = () => {
++    const hex = (value) => (value >>> 0).toString(16).padStart(8, "0");
++    const regs = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
++    console.log(`guest eip=${hex(e.wemu_eip(handle))} insns=${currentInsns()} `
++      + regs.map((name, index) => `${name}=${hex(e.wemu_reg(handle, index))}`).join(" "));
++    const esp = e.wemu_reg(handle, 4) >>> 0;
++    const view = new DataView(e.memory.buffer);
++    const words = [];
++    for (let at = esp; at < esp + 0x600 && at + 4 < 0x10010000; at += 4) {
++      const value = view.getUint32(at, true);
++      if (value >= 0x401000 && value < 0x687000) words.push(`${hex(at)}:${hex(value)}`);
++    }
++    console.log(`guest stack code pointers: ${words.join(" ")}`);
++  };
++  const currentInsns = () => (e.wemu_insns_lo(handle) >>> 0) + e.wemu_insns_hi(handle) * 0x1_0000_0000;
+   let stop = 0;
+   let lastRun = RUN_TIMEOUT;
+   let nextWakeMs = 0xffffffff;
+   const runStarted = performance.now();
+-  while (currentInsns() < cfg.maxInsns) {
++  const events = cfg.events.sort((a, b) => a.at - b.at);
++  const mouse = {
++    move: "wemu_mouse_move", down: "wemu_mouse_down", up: "wemu_mouse_up",
++    rdown: "wemu_mouse_right_down", rup: "wemu_mouse_right_up",
++  };
++  const saveShot = (file) => {
++    if (e.wemu_screenshot_png(handle) < 0) return console.log(`screenshot: ${lastError()}`);
++    fs.writeFileSync(file, new Uint8Array(e.memory.buffer, e.wemu_blob_ptr(handle), e.wemu_blob_len(handle)));
++  };
++  const runEvent = ({ action, args }) => {
++    const [x, y] = args.map(Number);
++    if (mouse[action]) e[mouse[action]](handle, x, y);
++    else if (action === "keydown") e.wemu_key_down(handle, x);
++    else if (action === "keyup") e.wemu_key_up(handle, x);
++    else if (action === "shot") saveShot(args[0]);
++    else throw new Error(`unknown event ${action}`);
++    console.log(`event ${action} ${args.join(" ")} insns=${currentInsns()}`);
++  };
++  while (currentInsns() < cfg.maxInsns && performance.now() - runStarted < cfg.maxMs) {
+     if (vfsFailure) throw vfsFailure;
+-    const result = check(e.wemu_run(handle, 0, 0), "emu_run");
++    while (events.length && events[0].at <= performance.now() - runStarted) runEvent(events.shift());
++    let result;
++    try {
++      result = check(e.wemu_run(handle, 0, 0), "emu_run");
++    } catch (error) {
++      dumpGuest();
++      throw error;
++    }
+     lastRun = result;
+     if (result === RUN_ASYNC_IO) {
+       if (!serviceVfsRequest()) {
+@@ -556,6 +625,10 @@ async function main() {
+         await new Promise((resolve) => setTimeout(resolve, Math.max(1, nextWakeMs)));
+         continue;
+       }
++      if (events.length) {
++        await new Promise((resolve) => setTimeout(resolve, 5));
++        continue;
++      }
+       break;
+     }
+     if (result === RUN_TIMEOUT) {
+@@ -582,10 +655,15 @@ async function main() {
+   }
+ 
+   if (cfg.screenshot) {
+-    check(e.wemu_screenshot_png(handle), "screenshot");
+-    const pngPtr = e.wemu_blob_ptr(handle);
+-    const pngLen = e.wemu_blob_len(handle);
+-    fs.writeFileSync(cfg.screenshot, new Uint8Array(e.memory.buffer, pngPtr, pngLen));
++    if (e.wemu_screenshot_png(handle) < 0) {
++      // Keep the run summary: "no visible window yet" is a useful result.
++      console.log(`screenshot: ${lastError()}`);
++      cfg.screenshot = "";
++    } else {
++      const pngPtr = e.wemu_blob_ptr(handle);
++      const pngLen = e.wemu_blob_len(handle);
++      fs.writeFileSync(cfg.screenshot, new Uint8Array(e.memory.buffer, pngPtr, pngLen));
++    }
+   }
+ 
+   const insns = currentInsns();

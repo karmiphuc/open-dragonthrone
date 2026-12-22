@@ -1,0 +1,280 @@
+From eea8321ecfbd434e92d55318fc9372c6e6c2714a Mon Sep 17 00:00:00 2001
+From: karmiphuc <karmiphuc@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:56:55 +0800
+Subject: [PATCH 05/13] Add guest calls and a research recorder
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Cargo.toml          |   1 +
+ src/lab.rs          | 106 ++++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs          |  46 +++++++++++++++++++
+ src/wasm_exports.rs |  39 ++++++++++++++++
+ 4 files changed, 192 insertions(+)
+ create mode 100644 src/lab.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 354badd..833aadc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,6 +11,7 @@ default = []
+ sdl2 = ["dep:sdl2"]
+ wasm-dom = []
+ aot-profile = ["dep:sha2"]
++lab = []
+ aot = ["dep:sha2", "dep:libloading"]
+ 
+ [lints.rust]
+diff --git a/src/lab.rs b/src/lab.rs
+new file mode 100644
+index 0000000..f7e6599
+--- /dev/null
++++ b/src/lab.rs
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Research recorder: which guest functions run, with what arguments, and who
++//! writes a watched address. Only built with the `lab` feature.
++use crate::cpu::{Cpu, Reg};
++use std::collections::{HashMap, HashSet};
++use std::fmt::Write;
++
++struct Call {
++    count: u64,
++    order: u64,
++    caller: u32,
++    ecx: u32,
++    args: [u32; 8],
++}
++
++#[derive(Default)]
++pub struct Lab {
++    pub on: bool,
++    calls: HashMap<u32, Call>,
++    order: u64,
++    probes: HashSet<u32>,
++    watches: Vec<(u32, u32)>,
++    log: String,
++}
++
++const LOG_LIMIT: usize = 8 << 20;
++
++// Guest RAM is identity mapped in the wasm build.
++fn peek(at: u32) -> u32 {
++    if (0x10000..0x1000_0000).contains(&at) {
++        unsafe { core::ptr::read_unaligned(at as usize as *const u32) }
++    } else {
++        0
++    }
++}
++
++impl Lab {
++    pub fn command(&mut self, op: u32, value: u32) {
++        match op {
++            0 => {
++                self.on = value != 0;
++                self.calls.clear();
++                self.order = 0;
++                self.log.clear();
++            }
++            1 => { self.probes.insert(value); }
++            2 => self.watches.push((value, peek(value))),
++            3 => { self.probes.clear(); self.watches.clear(); }
++            _ => {}
++        }
++    }
++
++    pub fn before(&mut self, cpu: &Cpu) -> bool {
++        let eip = cpu.eip;
++        if self.probes.contains(&eip) && self.log.len() < LOG_LIMIT {
++            let sp = cpu.reg(Reg::Esp);
++            let _ = write!(self.log, "probe {eip:x}");
++            for r in [Reg::Eax, Reg::Ecx, Reg::Edx, Reg::Ebx, Reg::Esi, Reg::Edi, Reg::Ebp] {
++                let _ = write!(self.log, " {:x}", cpu.reg(r));
++            }
++            self.log.push_str(" |");
++            for i in 0..12 {
++                let _ = write!(self.log, " {:x}", peek(sp.wrapping_add(i * 4)));
++            }
++            self.log.push('\n');
++        }
++        let word = peek(eip);
++        (word & 0xff) == 0xe8 || ((word & 0xff) == 0xff && ((word >> 11) & 7) == 2)
++    }
++
++    pub fn after(&mut self, from: u32, was_call: bool, cpu: &Cpu) {
++        if was_call {
++            self.order += 1;
++            let (order, sp) = (self.order, cpu.reg(Reg::Esp));
++            let entry = self.calls.entry(cpu.eip).or_insert_with(|| Call {
++                count: 0, order, caller: from, ecx: cpu.reg(Reg::Ecx),
++                args: core::array::from_fn(|i| peek(sp.wrapping_add(4 + i as u32 * 4))),
++            });
++            entry.count += 1;
++        }
++        for (at, old) in &mut self.watches {
++            let now = peek(*at);
++            if now != *old {
++                if self.log.len() < LOG_LIMIT {
++                    let _ = writeln!(self.log, "write {at:x} {old:x} {now:x} by {from:x} ecx {:x} esi {:x} edi {:x}",
++                        cpu.reg(Reg::Ecx), cpu.reg(Reg::Esi), cpu.reg(Reg::Edi));
++                }
++                *old = now;
++            }
++        }
++    }
++
++    pub fn report(&self) -> String {
++        let mut rows: Vec<_> = self.calls.iter().collect();
++        rows.sort_by_key(|(_, c)| c.order);
++        let mut out = self.log.clone();
++        for (to, c) in rows {
++            let _ = write!(out, "call {to:x} {} {} {:x} {:x}", c.count, c.order, c.caller, c.ecx);
++            for a in c.args {
++                let _ = write!(out, " {a:x}");
++            }
++            out.push('\n');
++        }
++        out
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index a92b629..2ae4802 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -16,6 +16,8 @@ mod aot_abi;
+ pub(crate) mod app_db;
+ pub mod arena;
+ pub mod backend;
++#[cfg(feature = "lab")]
++pub mod lab;
+ pub mod cpu;
+ #[cfg(not(target_os = "none"))]
+ pub mod debugger;
+@@ -589,6 +591,8 @@ pub struct Emulator {
+     pub backend: Box<dyn Backend>,
+     pub image: Option<PeImage>,
+     pub insns: u64,
++    #[cfg(feature = "lab")]
++    pub lab: lab::Lab,
+     pub max_insns: u64,
+     pub breakpoints: Vec<u32>,
+     pub trace: bool,
+@@ -642,6 +646,8 @@ impl Emulator {
+             image: None,
+             insns: 0,
+             max_insns: u64::MAX,
++            #[cfg(feature = "lab")]
++            lab: lab::Lab::default(),
+             breakpoints: Vec::new(),
+             trace: false,
+             trace_after: 0,
+@@ -1714,6 +1720,40 @@ impl Emulator {
+             && !self.memory.write_watch_enabled()
+     }
+ 
++    /// Run one guest function to completion between two guest instructions, then
++    /// restore the CPU. The caller must be at a point where the guest is idle.
++    /// Returns the function's EAX, or an error if it blocks or runs too long.
++    pub fn call_guest(&mut self, func: u32, ecx: u32, args: &[u32], budget: u64) -> Result<u32> {
++        const RETURN: u32 = 0x6fff_fff0;
++        let saved = self.cpu.clone();
++        let sp = saved.reg(cpu::Reg::Esp).wrapping_sub(64 + args.len() as u32 * 4) & !15;
++        self.memory.write_u32(sp, RETURN)?;
++        for (i, arg) in args.iter().enumerate() {
++            self.memory.write_u32(sp + 4 + i as u32 * 4, *arg)?;
++        }
++        self.cpu.set_reg(cpu::Reg::Esp, sp);
++        self.cpu.set_reg(cpu::Reg::Ecx, ecx);
++        self.cpu.eip = func;
++        let end = self.insns.saturating_add(budget);
++        let result = loop {
++            if self.cpu.eip == RETURN {
++                break Ok(self.cpu.reg(cpu::Reg::Eax));
++            }
++            if self.insns >= end || self.async_vfs_pending() || self.current_hle_task_waiting() {
++                break Err(Error::Cpu(format!("guest call {func:08x} did not finish (eip {:08x})", self.cpu.eip)));
++            }
++            match self.run_one_instruction() {
++                Ok(None) => {}
++                Ok(Some(reason)) => break Err(Error::Cpu(format!("guest call {func:08x} stopped: {reason:?}"))),
++                Err(err) => break Err(err),
++            }
++        };
++        if result.is_ok() {
++            self.cpu = saved;
++        }
++        result
++    }
++
+     #[cfg(not(debug_assertions))]
+     #[cfg_attr(
+         all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")),
+@@ -1743,6 +1783,8 @@ impl Emulator {
+                     continue;
+                 }
+             }
++            #[cfg(feature = "lab")]
++            let lab_call = self.lab.on && self.lab.before(&self.cpu);
+             let outcome = match self.cpu.step(&mut self.memory) {
+                 Ok(outcome) => outcome,
+                 Err(err) => {
+@@ -1754,6 +1796,10 @@ impl Emulator {
+             if outcome != StepOutcome::Halted {
+                 self.profile.step(eip, self.cpu.eip);
+             }
++            #[cfg(feature = "lab")]
++            if self.lab.on {
++                self.lab.after(eip, lab_call, &self.cpu);
++            }
+             match outcome {
+                 StepOutcome::Continue => insns += 1,
+                 StepOutcome::JumpedToHle => {
+diff --git a/src/wasm_exports.rs b/src/wasm_exports.rs
+index 7d5925d..6b854b3 100644
+--- a/src/wasm_exports.rs
++++ b/src/wasm_exports.rs
+@@ -896,6 +896,45 @@ pub unsafe extern "C" fn wemu_insns_hi(handle: u32) -> u32 {
+         .unwrap_or(0)
+ }
+ 
++/// Call a guest function while the guest is idle. EAX goes to `result_ptr`.
++#[no_mangle]
++pub unsafe extern "C" fn wemu_call_guest(
++    handle: u32,
++    func: u32,
++    ecx: u32,
++    args_ptr: u32,
++    args_len: u32,
++    result_ptr: u32,
++) -> i32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return -1;
++    };
++    let result = (|| -> Result<i32> {
++        let args: Vec<u32> = read_bytes(args_ptr, args_len.saturating_mul(4))?
++            .chunks_exact(4)
++            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++            .collect();
++        let eax = wasm.emu.call_guest(func, ecx, &args, 20_000_000)?;
++        unsafe { core::ptr::write_unaligned(result_ptr as usize as *mut u32, eax) };
++        Ok(0)
++    })();
++    finish_i32(wasm, result)
++}
++
++#[cfg(feature = "lab")]
++#[no_mangle]
++pub unsafe extern "C" fn wemu_lab(handle: u32, op: u32, value: u32) -> u32 {
++    let Some(wasm) = instance_mut(handle) else {
++        return 0;
++    };
++    if op == 9 {
++        wasm.last_blob = wasm.emu.lab.report().into_bytes();
++        return wasm.last_blob.len() as u32;
++    }
++    wasm.emu.lab.command(op, value);
++    0
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn wemu_eip(handle: u32) -> u32 {
+     instance_mut(handle)
