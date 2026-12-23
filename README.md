@@ -45,4 +45,4 @@ To use it on several of your own devices, [docs/CLOUDFLARE.md](docs/CLOUDFLARE.m
 | `docs/` | Notes on the program, its file formats and the Steward |
 
 ## Licences
-wemu is Apache-2.0, and so are the patches to it in `patches/wemu/`. No licence has been chosen yet for the rest. The game, its name and its content belong to their owners.
+Copyright 2026 karmiphuc. The code and notes here are under the [Apache License 2.0](LICENSE), and so is [wemu](https://github.com/44670/wemu), which `patches/wemu/` changes. The licence does not cover the game: its program, name and content belong to their owners.
